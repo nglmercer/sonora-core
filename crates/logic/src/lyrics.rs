@@ -101,10 +101,10 @@ pub async fn gather(
         let query = query.clone();
         tasks.spawn(async move {
             let name = provider.name();
-            let mut found = search_matches(provider.as_ref(), &query).await;
+            let mut found = search_matches(provider.as_ref(), &query, &query).await;
             if found.as_ref().is_some_and(Vec::is_empty)
                 && let Some(retry) = loose_query(&query)
-                && let Some(retried) = search_matches(provider.as_ref(), &retry).await
+                && let Some(retried) = search_matches(provider.as_ref(), &retry, &query).await
             {
                 found = Some(retried);
             }
@@ -132,21 +132,22 @@ pub async fn gather(
 
 async fn search_matches(
     provider: &dyn LyricsProvider,
-    query: &LyricsQuery,
+    search: &LyricsQuery,
+    exact: &LyricsQuery,
 ) -> Option<Vec<LyricsHit>> {
     let name = provider.name();
     provider
-        .search(query)
+        .search(search)
         .await
         .inspect_err(|error| log::warn!("lyrics: {name} did not answer: {error:#}"))
         .ok()
         .map(|mut found| {
             // Hits for another track are dropped here, before the lookup holds and copies them.
-            found.retain(|hit| lyrics::matched(query, hit));
+            found.retain(|hit| lyrics::matched(exact, hit));
             log::debug!(
                 "lyrics: {name} returned {} matching answer(s) for {}",
                 found.len(),
-                query.title
+                search.title
             );
             found
         })
@@ -179,6 +180,7 @@ mod tests {
 
     struct RetrySource {
         queries: Mutex<Vec<(String, String)>>,
+        hits: Vec<LyricsHit>,
     }
 
     #[async_trait::async_trait]
@@ -195,7 +197,7 @@ mod tests {
             };
             match calls {
                 1 => Ok(Vec::new()),
-                _ => Ok(vec![hit("retry", lyrics::plain("words"))]),
+                _ => Ok(self.hits.clone()),
             }
         }
     }
@@ -256,6 +258,7 @@ mod tests {
     async fn an_empty_answer_is_retried_with_a_loose_query() {
         let source = Arc::new(RetrySource {
             queries: Mutex::new(Vec::new()),
+            hits: vec![hit("retry", lyrics::plain("words"))],
         });
         let queries = source.clone();
         let query = LyricsQuery {
@@ -281,5 +284,30 @@ mod tests {
                 ("Song".to_owned(), "Artist".to_owned()),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn retry_hits_are_matched_against_the_original_query() {
+        let mut original = hit("retry", lyrics::plain("correct"));
+        original.title = "The (After) Life".to_owned();
+        let mut wrong = hit("retry", lyrics::plain("wrong"));
+        wrong.title = "The".to_owned();
+        let source = Arc::new(RetrySource {
+            queries: Mutex::new(Vec::new()),
+            hits: vec![wrong, original],
+        });
+        let query = LyricsQuery {
+            title: "The (After) Life".to_owned(),
+            artist: "Artist".to_owned(),
+            ..Default::default()
+        };
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        assert_eq!(
+            gather(vec![source], query, sender).await.unwrap(),
+            ["retry"]
+        );
+        let (_, hits) = receiver.recv().await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "The (After) Life");
     }
 }
