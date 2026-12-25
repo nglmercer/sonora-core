@@ -74,6 +74,8 @@ struct Parts {
     recent: Vec<GenreItem>,
     /// The provider's picks, or a mix from the library when it has none.
     picks: Vec<GenreItem>,
+    /// Whether the last mix of the library is in, after which nothing more comes for Quick picks.
+    mixed: bool,
     /// The provider's shelves as its feed listed them.
     sections: Vec<GenreSection>,
     released: Vec<Album>,
@@ -90,6 +92,8 @@ struct Parts {
 #[derive(Clone, Default, PartialEq)]
 struct Drawn {
     quick_picks: Vec<GenreItem>,
+    /// Whether Quick picks are empty only because they are still on their way.
+    picking: bool,
     page: Vec<GenreSection>,
 }
 
@@ -122,8 +126,10 @@ impl Parts {
 
     /// The page as it belongs, whatever is on screen.
     fn drawn(&self) -> Drawn {
+        let quick_picks = self.quick_picks();
         Drawn {
-            quick_picks: self.quick_picks(),
+            picking: self.picking(&quick_picks),
+            quick_picks,
             page: self.compose(&self.sections, None),
         }
     }
@@ -144,12 +150,13 @@ impl Parts {
                     .clone()
             })
             .collect();
-        let quick_picks = self.quick_picks();
+        let mut quick_picks = self.quick_picks();
+        if !quick_picks.starts_with(&before.quick_picks) {
+            quick_picks.clone_from(&before.quick_picks);
+        }
         Drawn {
-            quick_picks: match quick_picks.starts_with(&before.quick_picks) {
-                true => quick_picks,
-                false => before.quick_picks.clone(),
-            },
+            picking: self.picking(&quick_picks),
+            quick_picks,
             page: self.compose(
                 &sections,
                 Some(&before.page).filter(|page| !page.is_empty()),
@@ -160,6 +167,10 @@ impl Parts {
     /// The recent items, then the picks that are not among them already.
     fn quick_picks(&self) -> Vec<GenreItem> {
         quick_picks(&self.recent, &self.picks)
+    }
+
+    fn picking(&self, quick_picks: &[GenreItem]) -> bool {
+        quick_picks.is_empty() && !self.mixed
     }
 
     /// What was played lately, the new releases and the editors' picks, then the provider's other
@@ -248,6 +259,7 @@ impl Read {
         let copier = self.accounts.copier(&self.slug);
         HomeFeed {
             quick_picks: copier.items(&drawn.quick_picks),
+            picking: drawn.picking,
             shelves: copier.shelves(&drawn.page),
         }
     }
@@ -394,7 +406,11 @@ impl Read {
             tokio::time::sleep(pause).await;
             self.feed().await.ok();
         }
-        futures::join!(self.dress(), self.mix(), self.recall());
+        let mix = async {
+            self.mix().await;
+            self.change(|parts| parts.mixed = true);
+        };
+        futures::join!(self.dress(), mix, self.recall());
         let lacking = {
             let state = self.state();
             let listed = state
