@@ -42,7 +42,6 @@ mod search;
 mod session;
 mod settings;
 mod shelved;
-#[cfg(target_os = "android")]
 mod spectrum;
 mod streams;
 mod systemplayer;

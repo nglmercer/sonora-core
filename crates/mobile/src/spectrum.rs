@@ -1,4 +1,4 @@
-//! Read access to the active playback engine's spectrum for the Android player.
+//! Read access to the active playback engine's spectrum for the mobile players.
 
 use std::sync::{Arc, Mutex, PoisonError};
 

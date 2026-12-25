@@ -477,7 +477,6 @@ pub(crate) enum Answer {
 struct Shown {
     playback: Playback,
     queue: Queue,
-    #[cfg(target_os = "android")]
     spectrum: Option<(u64, Option<music::Spectrum>)>,
     /// When `playback` was told.
     since: Option<Instant>,
@@ -527,7 +526,6 @@ impl Handle {
     }
 
     /// The current engine's analyzer, together with the generation that owns its samples.
-    #[cfg(target_os = "android")]
     pub(crate) fn spectrum(&self) -> Option<(u64, music::Spectrum)> {
         let shown = self.shown();
         let (generation, spectrum) = shown.spectrum.as_ref()?;
@@ -2679,15 +2677,12 @@ impl Deck {
         self.told_revision = revision;
 
         let mut shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
-        #[cfg(target_os = "android")]
-        {
-            let generation = self.engine.as_ref().map(|engine| engine.generation);
-            if shown.spectrum.as_ref().map(|(generation, _)| *generation) != generation {
-                shown.spectrum = self
-                    .engine
-                    .as_ref()
-                    .map(|engine| (engine.generation, engine.player.spectrum()));
-            }
+        let generation = self.engine.as_ref().map(|engine| engine.generation);
+        if shown.spectrum.as_ref().map(|(generation, _)| *generation) != generation {
+            shown.spectrum = self
+                .engine
+                .as_ref()
+                .map(|engine| (engine.generation, engine.player.spectrum()));
         }
         shown.opening = self.opening();
         shown.since = Some(Instant::now());
