@@ -78,8 +78,9 @@ const SUBTITLE_READS: usize = 4;
 const SUBTITLE_DEADLINE: Duration = Duration::from_secs(5);
 /// Leave time for a failed native sign-in to settle before optional readers give up.
 const NAVIDROME_SIGN_IN_WAIT: Duration = Duration::from_secs(4);
-/// The native sign-in endpoint is shared and rate-limited across all features of an account.
-const NAVIDROME_SIGN_IN_COOLDOWN: Duration = Duration::from_secs(60);
+/// How long a failed native sign-in keeps every feature of the account from trying another. Navidrome
+/// takes five in twenty seconds by default. A reader that tries again after a longer pause gets one.
+const NAVIDROME_SIGN_IN_COOLDOWN: Duration = Duration::from_secs(10);
 /// Navidrome takes up to 10 MB by default, and shows a cover at most this large.
 const PLAYLIST_COVER: CoverLimits = CoverLimits {
     side: 1500,
