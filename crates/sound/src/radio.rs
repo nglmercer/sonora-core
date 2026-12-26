@@ -219,10 +219,12 @@ fn stream_title(note: &[u8], charset: Option<&'static Encoding>) -> Option<Strin
     (!value.is_empty()).then(|| value.to_owned())
 }
 
-/// Reads a station's metadata charset, with the ICY-specific header taking precedence.
+/// Reads a station's legacy metadata charset, preferring the ICY header. The note's keys,
+/// delimiters and padding must keep their ASCII byte values, so ignore incompatible charsets.
 fn metadata_charset(headers: &HeaderMap) -> Option<&'static Encoding> {
     fn encoding(label: &str) -> Option<&'static Encoding> {
         Encoding::for_label_no_replacement(label.trim().trim_matches('"').as_bytes())
+            .filter(|encoding| encoding.is_ascii_compatible())
     }
     headers
         .get("icy-charset")
@@ -239,26 +241,26 @@ fn metadata_charset(headers: &HeaderMap) -> Option<&'static Encoding> {
         })
 }
 
-/// Use a declaration or UTF-8 first. Infer Windows-1251 only when the detector identifies it
-/// and there is a Cyrillic word, since isolated Western accents can look like Cyrillic letters.
+/// Preserve valid UTF-8, then honor a legacy declaration. Infer Windows-1251 only if the
+/// detector selects it and finds a Cyrillic word of four or more letters with a lowercase letter.
+/// This excludes all-caps Western collisions and also leaves unlabelled all-caps Cyrillic as
+/// Latin-1. Some lowercase byte sequences can still be ambiguous.
 fn text(bytes: &[u8], charset: Option<&'static Encoding>) -> String {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_owned();
+    }
     if let Some(text) = charset
         .and_then(|charset| charset.decode_without_bom_handling_and_without_replacement(bytes))
     {
         return text.into_owned();
     }
-    if let Ok(text) = std::str::from_utf8(bytes) {
-        return text.to_owned();
-    }
     let mut detector = EncodingDetector::new();
     detector.feed(bytes, true);
-    let (guessed, likely) = detector.guess_assess(None, false);
-    if likely
-        && guessed == WINDOWS_1251
+    if detector.guess(None, false) == WINDOWS_1251
         && let Some(text) = WINDOWS_1251.decode_without_bom_handling_and_without_replacement(bytes)
         && text
             .split(|letter: char| !('А'..='я').contains(&letter) && !matches!(letter, 'Ё' | 'ё'))
-            .any(|word| word.chars().count() >= 4)
+            .any(|word| word.chars().count() >= 4 && word.chars().any(char::is_lowercase))
     {
         return text.into_owned();
     }
@@ -363,6 +365,7 @@ mod tests {
             ("StreamTitle='Один';".as_bytes(), "Один"),
             (b"StreamTitle='Bj\xf6rk - J\xf3ga';", "Björk - Jóga"),
             (b"StreamTitle='Caf\xe9 d\xe9j\xe0 vu';", "Café déjà vu"),
+            (b"StreamTitle='\xc0\xc9\xcf\xd6\xdc';", "ÀÉÏÖÜ"),
             (
                 b"StreamTitle='Guns N' Roses';StreamUrl='\xff';",
                 "Guns N' Roses",
@@ -385,6 +388,10 @@ mod tests {
         );
         headers.insert("icy-charset", "ISO-8859-1".parse().unwrap());
         assert_eq!(
+            stream_title("StreamTitle='Один';".as_bytes(), metadata_charset(&headers)).as_deref(),
+            Some("Один")
+        );
+        assert_eq!(
             stream_title(
                 b"StreamTitle='\xcf\xf0\xe0\xe2\xe8\xeb\xe0';",
                 metadata_charset(&headers)
@@ -394,9 +401,57 @@ mod tests {
         );
     }
 
+    #[test]
+    fn incompatible_charsets_cannot_decode_the_icy_framing() {
+        let mut headers = HeaderMap::new();
+        headers.insert("icy-charset", "UTF-16BE".parse().unwrap());
+        headers.insert(
+            CONTENT_TYPE,
+            "audio/mpeg; charset=UTF-16LE".parse().unwrap(),
+        );
+        assert!(metadata_charset(&headers).is_none());
+        let utf16: Vec<u8> = "StreamTitle='Один';"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(stream_title(&utf16, metadata_charset(&headers)), None);
+        headers.insert(
+            CONTENT_TYPE,
+            "audio/mpeg; charset=windows-1251".parse().unwrap(),
+        );
+        assert_eq!(metadata_charset(&headers), Some(WINDOWS_1251));
+    }
+
     #[tokio::test]
-    async fn tuning_publishes_the_declared_charset_through_the_title_watch() {
+    async fn tuning_publishes_titles_through_the_title_watch() {
         let _ = rustls::crypto::ring::default_provider().install_default();
+        for (header, note, expected) in [
+            (
+                "icy-charset: windows-1251\r\n",
+                b"StreamTitle='\xc4\xe0';".as_slice(),
+                "Да",
+            ),
+            (
+                "icy-charset: ISO-8859-1\r\n",
+                "StreamTitle='Один';".as_bytes(),
+                "Один",
+            ),
+            (
+                "icy-charset: UTF-16LE\r\n",
+                b"StreamTitle='\xc0\xc9\xcf\xd6\xdc';",
+                "ÀÉÏÖÜ",
+            ),
+            (
+                "",
+                b"StreamTitle='TAKETAKE - \xcf\xf0\xe0\xe2\xe8\xeb\xe0';",
+                "TAKETAKE - Правила",
+            ),
+        ] {
+            expect_tuned_title(header, note, expected).await;
+        }
+    }
+
+    async fn expect_tuned_title(header: &'static str, note: &'static [u8], expected: &str) {
         let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = format!("http://{}", server.local_addr().unwrap());
         let serving = tokio::spawn(async move {
@@ -411,11 +466,15 @@ mod tests {
                     .to_ascii_lowercase()
                     .contains("icy-metadata: 1")
             );
-            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nicy-metaint: 32768\r\nicy-charset: windows-1251\r\nConnection: close\r\n\r\n").await.unwrap();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nicy-metaint: {PREROLL}\r\n{header}Connection: close\r\n\r\n"
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
             let mut audio = vec![0; PREROLL];
-            audio.push(2);
-            audio.extend_from_slice(b"StreamTitle='\xc4\xe0';");
-            audio.resize(PREROLL + 33, 0);
+            let units = note.len().div_ceil(16);
+            audio.push(u8::try_from(units).unwrap());
+            audio.extend_from_slice(note);
+            audio.resize(PREROLL + 1 + 16 * units, 0);
             socket.write_all(&audio).await.unwrap();
         });
         let tuned = tune(&address).await.unwrap();
@@ -424,7 +483,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(titles.borrow().as_deref(), Some("Да"));
+        assert_eq!(titles.borrow().as_deref(), Some(expected));
         serving.await.unwrap();
     }
 }
