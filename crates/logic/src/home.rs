@@ -524,36 +524,113 @@ pub fn quick_picks(recent: &[GenreItem], picks: &[GenreItem]) -> Vec<GenreItem> 
         .collect()
 }
 
+/// The verified cards and unresolved rule lookups in the order the provider listed them.
+#[derive(Clone, Default)]
+pub struct SmartPlaylistScan {
+    entries: Vec<PlaylistRules>,
+    connection_error: Option<String>,
+}
+
+#[derive(Clone)]
+enum PlaylistRules {
+    Confirmed(Playlist),
+    Pending(Playlist),
+}
+
+impl SmartPlaylistScan {
+    /// The playlists whose rules the provider confirmed.
+    pub fn playlists(&self) -> impl Iterator<Item = &Playlist> {
+        self.entries.iter().filter_map(|entry| match entry {
+            PlaylistRules::Confirmed(playlist) => Some(playlist),
+            PlaylistRules::Pending(_) => None,
+        })
+    }
+
+    /// Whether a rule read failed or ran out of time and can be tried again.
+    pub fn incomplete(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| matches!(entry, PlaylistRules::Pending(_)))
+    }
+
+    /// The first transport failure that reads as a lost connection in this pass, if any.
+    pub fn connection_error(&self) -> Option<&str> {
+        self.connection_error.as_deref()
+    }
+
+    /// Tries the unresolved reads again while retaining the positions of verified cards.
+    pub async fn retry(self, smart: &dyn SmartPlaylists) -> Self {
+        read_playlist_rules(self.entries.into_iter(), smart).await
+    }
+}
+
 /// Read-only is also used for ordinary playlists that the user cannot edit. Ask the rules API
 /// before showing one, keeping the listing order and limiting the number of concurrent reads.
 pub async fn smart_playlists(
     playlists: Vec<Playlist>,
     smart: &dyn SmartPlaylists,
-) -> Vec<Playlist> {
+) -> SmartPlaylistScan {
     let mut seen = HashSet::new();
     let candidates = playlists
         .into_iter()
         .filter(|playlist| playlist.read_only && !playlist.name.is_empty())
-        .filter(|playlist| seen.insert(playlist.id.clone()));
-    stream::iter(candidates)
-        .map(|playlist| async move {
-            let detail = smart.smart_playlist(playlist.id.as_str()).await.ok()?;
-            detail.rules.is_some().then_some(playlist)
+        .filter(|playlist| seen.insert(playlist.id.clone()))
+        .map(PlaylistRules::Pending);
+    read_playlist_rules(candidates, smart).await
+}
+
+/// The deadline gives each provider enough time for a rules read and any follow-up requests
+/// it needs, while bounding how long a stalled response blocks the other cards.
+const RULE_WAIT: Duration = Duration::from_secs(6);
+
+async fn read_playlist_rules(
+    candidates: impl Iterator<Item = PlaylistRules>,
+    smart: &dyn SmartPlaylists,
+) -> SmartPlaylistScan {
+    let checks = stream::iter(candidates)
+        .map(|entry| async move {
+            let PlaylistRules::Pending(playlist) = entry else {
+                return Some((entry, None));
+            };
+            match tokio::time::timeout(RULE_WAIT, smart.smart_playlist(playlist.id.as_str())).await
+            {
+                Ok(Ok(detail)) => detail
+                    .rules
+                    .is_some()
+                    .then_some((PlaylistRules::Confirmed(playlist), None)),
+                Ok(Err(error)) => {
+                    let reason = format!("{error:#}");
+                    let lost = music::trouble::offline(&reason).then_some(reason);
+                    Some((PlaylistRules::Pending(playlist), lost))
+                }
+                Err(_) => Some((PlaylistRules::Pending(playlist), None)),
+            }
         })
         .buffered(RULE_READS)
-        .filter_map(std::future::ready)
-        .take(ADDED_LIMIT)
-        .collect()
-        .await
+        .filter_map(std::future::ready);
+    let mut checks = std::pin::pin!(checks);
+    let mut scan = SmartPlaylistScan::default();
+    let mut confirmed = 0;
+    while let Some((entry, connection_error)) = checks.next().await {
+        if scan.connection_error.is_none() {
+            scan.connection_error = connection_error;
+        }
+        confirmed += usize::from(matches!(entry, PlaylistRules::Confirmed(_)));
+        scan.entries.push(entry);
+        if confirmed == ADDED_LIMIT {
+            break;
+        }
+    }
+    scan
 }
 
 /// Collects distinct playable stations from the feed, followed by the verified smart playlists.
 /// The two keep their own card types and playback behavior.
-pub fn stations_shelf(
+pub fn stations_shelf<'a>(
     plays_stations: bool,
     recent: &[GenreItem],
     sections: &[GenreSection],
-    smart: &[Playlist],
+    smart: impl IntoIterator<Item = &'a Playlist>,
 ) -> Option<GenreSection> {
     let mut seen = HashSet::new();
     let stations = sections
@@ -566,7 +643,7 @@ pub fn stations_shelf(
         })
         .cloned();
     let items: Vec<_> = stations
-        .chain(smart.iter().cloned().map(GenreItem::Playlist))
+        .chain(smart.into_iter().cloned().map(GenreItem::Playlist))
         .take(ADDED_LIMIT)
         .collect();
     (!items.is_empty()).then(|| GenreSection {
@@ -593,8 +670,8 @@ mod tests {
 
     use super::{
         ADDED_LIMIT, ALBUM_COUNT, ALBUM_EVERY, EDITORS_TITLE, LIMIT, NEWEST_TITLE, PLAYED_TITLE,
-        RELEASES_TITLE, SIMILAR_COUNT, composed, library_mix, mixed, played_shelf, quick_picks,
-        smart_playlists, stations_shelf,
+        RELEASES_TITLE, RULE_WAIT, SIMILAR_COUNT, composed, library_mix, mixed, played_shelf,
+        quick_picks, smart_playlists, stations_shelf,
     };
 
     fn track(name: &str, index: usize, artist: usize) -> Track {
@@ -911,15 +988,25 @@ mod tests {
         assert!(stations_shelf(true, &[], &[], &[]).is_none());
     }
 
-    struct Rules;
+    #[derive(Default)]
+    struct Rules {
+        calls: std::sync::Mutex<Vec<String>>,
+    }
 
     #[async_trait]
     impl SmartPlaylists for Rules {
         async fn smart_playlist(&self, id: &str) -> anyhow::Result<SmartPlaylist> {
+            if id == "stalled" {
+                return std::future::pending().await;
+            }
+            let mut calls = self.calls.lock().unwrap();
+            let first = !calls.iter().any(|called| called == id);
+            calls.push(id.to_owned());
+            drop(calls);
             let rules = match id {
                 "plain" => None,
-                "unavailable" => anyhow::bail!("the server did not answer"),
-                "smart" => Some(SmartRules::default()),
+                "first" if first => anyhow::bail!("connection reset"),
+                "first" | "smart" => Some(SmartRules::default()),
                 _ => panic!("unexpected rules lookup: {id}"),
             };
             Ok(SmartPlaylist {
@@ -943,15 +1030,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_read_only_playlist_needs_rules_to_appear() {
+    async fn a_partial_rules_scan_retries_only_failures_in_listing_order() {
         let smart = playlist("smart", true);
+        let first = playlist("first", true);
+        let rules = Rules::default();
         let candidates = vec![
             playlist("manual", false),
             playlist("plain", true),
-            playlist("unavailable", true),
+            first.clone(),
             smart.clone(),
             smart.clone(),
         ];
-        assert_eq!(smart_playlists(candidates, &Rules).await, [smart]);
+        let scan = smart_playlists(candidates, &rules).await;
+        assert!(scan.incomplete());
+        assert_eq!(scan.connection_error(), Some("connection reset"));
+        assert_eq!(scan.playlists().collect::<Vec<_>>(), [&smart]);
+
+        let scan = scan.retry(&rules).await;
+        assert!(!scan.incomplete());
+        assert_eq!(scan.connection_error(), None);
+        assert_eq!(scan.playlists().collect::<Vec<_>>(), [&first, &smart]);
+        assert_eq!(
+            *rules.calls.lock().unwrap(),
+            ["plain", "first", "smart", "first"]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_lookup_releases_the_cards_after_its_deadline() {
+        let rules = Rules::default();
+        let smart = playlist("smart", true);
+        let began = tokio::time::Instant::now();
+        let scan = smart_playlists(vec![playlist("stalled", true), smart.clone()], &rules).await;
+
+        assert_eq!(began.elapsed(), RULE_WAIT);
+        assert!(scan.incomplete());
+        assert_eq!(scan.connection_error(), None);
+        assert_eq!(scan.playlists().collect::<Vec<_>>(), [&smart]);
     }
 }
