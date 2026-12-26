@@ -463,7 +463,7 @@ fn artist_key(track: &Track) -> &str {
 /// listener looks at. A shelf already drawn there stays where it is with the cards it has, and one
 /// that only arrives now goes to the end, so nothing moves under their eyes. `stations` leads all of
 /// them, and is the one shelf that takes new cards at its end while it is drawn. A shelf of
-/// nothing but stations that are all on it gives way to it.
+/// nothing but stations that are all on it gives way to it, unless it opens a page of its own.
 pub fn composed(
     sections: &[GenreSection],
     played: Option<&GenreSection>,
@@ -488,10 +488,11 @@ pub fn composed(
     let sections: Vec<GenreSection> = sections
         .iter()
         .filter(|section| {
-            !section
-                .items
-                .iter()
-                .all(|item| matches!(item, GenreItem::Station(_)) && holds(&row, item))
+            section.more.is_some()
+                || !section
+                    .items
+                    .iter()
+                    .all(|item| matches!(item, GenreItem::Station(_)) && holds(&row, item))
         })
         .cloned()
         .collect();
@@ -1077,6 +1078,10 @@ mod tests {
         assert_eq!(page[0].items, [station("a"), station("b")]);
         let again = composed(&feed, None, &[], None, stations(), Some(&page));
         assert_eq!(again, page);
+        let mut linked = feed.clone();
+        linked[1].more = Some(SectionLink::Shelf("all".to_owned()));
+        let page = composed(&linked, None, &[], None, stations(), None);
+        assert_eq!(titles(&page), [STATIONS_TITLE, "Picks", "Stations for You"]);
         // A provider whose stations do not play keeps its shelf.
         let page = composed(&feed, None, &[], None, None, None);
         assert_eq!(titles(&page), ["Picks", "Stations for You"]);
