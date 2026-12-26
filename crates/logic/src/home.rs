@@ -3,7 +3,7 @@
 
 use std::cmp::Reverse;
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 use std::time::Duration;
 
 use futures::{StreamExt as _, stream};
@@ -653,8 +653,9 @@ async fn read_playlist_rules(
     candidates: impl Iterator<Item = PlaylistRules>,
     smart: &dyn SmartPlaylists,
 ) -> SmartPlaylistScan {
+    let warned = Once::new();
     let checks = stream::iter(candidates)
-        .map(|entry| async move {
+        .map(async |entry| {
             let PlaylistRules::Pending(playlist) = entry else {
                 return Some(entry);
             };
@@ -665,7 +666,9 @@ async fn read_playlist_rules(
                     .is_some()
                     .then_some(PlaylistRules::Confirmed(playlist)),
                 Ok(Err(error)) => {
-                    log::warn!("home: cannot read the rules of a playlist: {error:#}");
+                    warned.call_once(|| {
+                        log::warn!("home: cannot read a playlist's rules: {error:#}")
+                    });
                     Some(PlaylistRules::Pending(playlist))
                 }
                 Err(_) => Some(PlaylistRules::Pending(playlist)),
