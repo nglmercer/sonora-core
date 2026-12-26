@@ -59,6 +59,10 @@ pub const STATIONS_TITLE: &str = "home-stations";
 /// How many smart-playlist rules requests may be in flight at once.
 const RULE_READS: usize = 4;
 
+/// The deadline gives each provider enough time for a rules read and any follow-up requests
+/// it needs, while bounding how long a stalled response blocks the other cards.
+const RULE_WAIT: Duration = Duration::from_secs(6);
+
 /// The Fluent key over the shelf of what was played lately. A provider that puts it over a shelf of
 /// its own vouches that the shelf holds what Sonora played too.
 pub const PLAYED_TITLE: &str = "home-recently-played";
@@ -457,8 +461,80 @@ fn artist_key(track: &Track) -> &str {
 /// and the editors' picks. A shelf the provider has of one of these gives way to Sonora's, so none
 /// is there twice, and leads the page itself where Sonora has none. `drawn` is the page the
 /// listener looks at. A shelf already drawn there stays where it is with the cards it has, and one
-/// that only arrives now goes to the end, so nothing moves under their eyes.
+/// that only arrives now goes to the end, so nothing moves under their eyes. `stations` leads all of
+/// them, and is the one shelf that takes new cards at its end while it is drawn.
 pub fn composed(
+    sections: &[GenreSection],
+    played: Option<&GenreSection>,
+    released: &[Album],
+    editors: Option<&GenreSection>,
+    stations: Option<GenreSection>,
+    drawn: Option<&[GenreSection]>,
+) -> Vec<GenreSection> {
+    let shown = drawn.and_then(|page| {
+        let at = page
+            .iter()
+            .position(|section| section.title == STATIONS_TITLE)?;
+        Some((&page[..at], &page[at], &page[at + 1..]))
+    });
+    let Some((before, shelf, after)) = shown else {
+        let mut page = led(sections, played, released, editors, drawn);
+        if let Some(shelf) = stations {
+            let at = match drawn {
+                Some(_) => page.len(),
+                None => 0,
+            };
+            page.insert(at, shelf);
+        }
+        return page;
+    };
+    // The other shelves know their places on a page without Stations.
+    let others = [before, after].concat();
+    let others = (!others.is_empty()).then_some(others.as_slice());
+    let mut page = led(sections, played, released, editors, others);
+    page.insert(
+        stations_position(before, &page),
+        extended_stations(shelf, stations),
+    );
+    page
+}
+
+/// Where Stations goes back on a page: after the closest shelf that preceded it and is still there,
+/// or first if none is.
+fn stations_position(preceding: &[GenreSection], page: &[GenreSection]) -> usize {
+    preceding
+        .iter()
+        .rev()
+        .find_map(|section| {
+            page.iter()
+                .position(|kept| kept == section)
+                .or_else(|| page.iter().position(|kept| kept.title == section.title))
+        })
+        .map_or(0, |position| position + 1)
+}
+
+/// The drawn Stations shelf with the cards of `fresh` it lacks at its end. No card on it moves or
+/// changes.
+fn extended_stations(shown: &GenreSection, fresh: Option<GenreSection>) -> GenreSection {
+    let mut shelf = shown.clone();
+    for item in fresh.into_iter().flat_map(|fresh| fresh.items) {
+        if shelf.items.len() >= ADDED_LIMIT {
+            break;
+        }
+        let drawn = shelf.items.iter().any(|card| match (card, &item) {
+            (GenreItem::Station(card), GenreItem::Station(item)) => card.id == item.id,
+            (GenreItem::Playlist(card), GenreItem::Playlist(item)) => card.id == item.id,
+            _ => false,
+        });
+        if !drawn {
+            shelf.items.push(item);
+        }
+    }
+    shelf
+}
+
+/// The page [`composed`] makes, before Stations goes on it.
+fn led(
     sections: &[GenreSection],
     played: Option<&GenreSection>,
     released: &[Album],
@@ -579,10 +655,6 @@ pub async fn smart_playlists(
     read_playlist_rules(candidates, smart).await
 }
 
-/// The deadline gives each provider enough time for a rules read and any follow-up requests
-/// it needs, while bounding how long a stalled response blocks the other cards.
-const RULE_WAIT: Duration = Duration::from_secs(6);
-
 async fn read_playlist_rules(
     candidates: impl Iterator<Item = PlaylistRules>,
     smart: &dyn SmartPlaylists,
@@ -670,8 +742,8 @@ mod tests {
 
     use super::{
         ADDED_LIMIT, ALBUM_COUNT, ALBUM_EVERY, EDITORS_TITLE, LIMIT, NEWEST_TITLE, PLAYED_TITLE,
-        RELEASES_TITLE, RULE_WAIT, SIMILAR_COUNT, composed, library_mix, mixed, played_shelf,
-        quick_picks, smart_playlists, stations_shelf,
+        RELEASES_TITLE, RULE_WAIT, SIMILAR_COUNT, STATIONS_TITLE, composed, library_mix, mixed,
+        played_shelf, quick_picks, smart_playlists, stations_shelf,
     };
 
     fn track(name: &str, index: usize, artist: usize) -> Track {
@@ -874,14 +946,14 @@ mod tests {
             shelf("Recently Played", 2),
             shelf("New releases for you", 2),
         ];
-        let page = composed(&feed, Some(&played), &albums(1), Some(&editors), None);
+        let page = composed(&feed, Some(&played), &albums(1), Some(&editors), None, None);
         assert_eq!(
             titles(&page),
             [PLAYED_TITLE, RELEASES_TITLE, EDITORS_TITLE, "Mixes"]
         );
 
         // With nothing to put in their place the service's own lead.
-        let page = composed(&feed, None, &[], None, None);
+        let page = composed(&feed, None, &[], None, None, None);
         assert_eq!(
             titles(&page),
             ["Recently Played", "New releases for you", "Mixes"]
@@ -893,7 +965,7 @@ mod tests {
             shelf(NEWEST_TITLE, 2),
             shelf(PLAYED_TITLE, 2),
         ];
-        let page = composed(&own, Some(&played), &[], None, None);
+        let page = composed(&own, Some(&played), &[], None, None, None);
         assert_eq!(titles(&page), [PLAYED_TITLE, NEWEST_TITLE, "Mixes"]);
         assert_eq!(page[0], own[2]);
     }
@@ -901,9 +973,9 @@ mod tests {
     #[test]
     fn a_drawn_page_keeps_its_shelves_in_place() {
         let feed = [shelf("Mixes", 2), shelf("New releases", 2)];
-        let drawn = composed(&feed, None, &[], None, None);
+        let drawn = composed(&feed, None, &[], None, None, None);
         let played = shelf(PLAYED_TITLE, 1);
-        let page = composed(&feed, Some(&played), &albums(1), None, Some(&drawn));
+        let page = composed(&feed, Some(&played), &albums(1), None, None, Some(&drawn));
         assert_eq!(titles(&page), ["New releases", "Mixes", PLAYED_TITLE]);
     }
 
@@ -948,6 +1020,62 @@ mod tests {
         let picks = [song.clone(), other.clone(), album.clone()];
         let shown = quick_picks(&[album.clone(), song.clone()], &picks);
         assert_eq!(shown, [album, song, other]);
+    }
+
+    #[test]
+    fn stations_lead_the_page_and_stay_beside_the_shelf_they_follow() {
+        let stations = || Some(shelf(STATIONS_TITLE, 1));
+        let feed = [shelf("one", 1), shelf("two", 1)];
+        let page = composed(&feed, None, &[], None, stations(), None);
+        assert_eq!(titles(&page), [STATIONS_TITLE, "one", "two"]);
+
+        let drawn = composed(&feed, None, &[], None, None, None);
+        let late = composed(&feed, None, &[], None, stations(), Some(&drawn));
+        assert_eq!(titles(&late), ["one", "two", STATIONS_TITLE]);
+
+        // A shelf that leaves takes its place with it, so Stations moves up beside the one before.
+        let feed = [shelf("one", 1), shelf("three", 1)];
+        let page = composed(&feed, None, &[], None, stations(), Some(&late));
+        assert_eq!(titles(&page), ["one", STATIONS_TITLE, "three"]);
+
+        // Until the feed is in, Stations is all there is, and the rest then lands under it.
+        let alone = composed(&[], None, &[], None, stations(), None);
+        let page = composed(&feed, None, &[], None, stations(), Some(&alone));
+        assert_eq!(titles(&page), [STATIONS_TITLE, "one", "three"]);
+    }
+
+    #[test]
+    fn drawn_stations_only_take_new_cards_at_their_end() {
+        let native = station("shared id");
+        let smart = playlist("shared id", true);
+        let mut renamed = smart.clone();
+        renamed.name = "a changed name".to_owned();
+        let stations = |plays: bool, smart: &[Playlist]| {
+            stations_shelf(plays, std::slice::from_ref(&native), &[], smart)
+        };
+        let over = |drawn: Option<GenreSection>, fresh| {
+            let drawn = composed(&[], None, &[], None, drawn, None);
+            let page = composed(&[], None, &[], None, fresh, Some(&drawn));
+            page.into_iter().next().unwrap().items
+        };
+
+        let fresh = || stations(true, std::slice::from_ref(&renamed));
+        let first = stations(false, std::slice::from_ref(&smart));
+        assert_eq!(
+            over(first, fresh()),
+            [GenreItem::Playlist(smart), native.clone()]
+        );
+        assert_eq!(
+            over(stations(true, &[]), fresh()),
+            [native.clone(), GenreItem::Playlist(renamed.clone())]
+        );
+
+        let many: Vec<_> = (0..ADDED_LIMIT)
+            .map(|index| playlist(&format!("playlist {index}"), true))
+            .collect();
+        let full = over(stations(true, &[]), stations(false, &many));
+        assert_eq!(full.len(), ADDED_LIMIT);
+        assert_eq!(full[0], native);
     }
 
     fn playlist(id: &str, read_only: bool) -> Playlist {
