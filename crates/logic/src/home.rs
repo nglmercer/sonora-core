@@ -604,7 +604,6 @@ pub fn quick_picks(recent: &[GenreItem], picks: &[GenreItem]) -> Vec<GenreItem> 
 #[derive(Clone, Default)]
 pub struct SmartPlaylistScan {
     entries: Vec<PlaylistRules>,
-    connection_error: Option<String>,
 }
 
 #[derive(Clone)]
@@ -627,11 +626,6 @@ impl SmartPlaylistScan {
         self.entries
             .iter()
             .any(|entry| matches!(entry, PlaylistRules::Pending(_)))
-    }
-
-    /// The first transport failure that reads as a lost connection in this pass, if any.
-    pub fn connection_error(&self) -> Option<&str> {
-        self.connection_error.as_deref()
     }
 
     /// Tries the unresolved reads again while retaining the positions of verified cards.
@@ -662,20 +656,19 @@ async fn read_playlist_rules(
     let checks = stream::iter(candidates)
         .map(|entry| async move {
             let PlaylistRules::Pending(playlist) = entry else {
-                return Some((entry, None));
+                return Some(entry);
             };
-            match tokio::time::timeout(RULE_WAIT, smart.smart_playlist(playlist.id.as_str())).await
-            {
+            let read = smart.smart_playlist(playlist.id.as_str());
+            match tokio::time::timeout(RULE_WAIT, read).await {
                 Ok(Ok(detail)) => detail
                     .rules
                     .is_some()
-                    .then_some((PlaylistRules::Confirmed(playlist), None)),
+                    .then_some(PlaylistRules::Confirmed(playlist)),
                 Ok(Err(error)) => {
-                    let reason = format!("{error:#}");
-                    let lost = music::trouble::offline(&reason).then_some(reason);
-                    Some((PlaylistRules::Pending(playlist), lost))
+                    log::warn!("home: cannot read the rules of a playlist: {error:#}");
+                    Some(PlaylistRules::Pending(playlist))
                 }
-                Err(_) => Some((PlaylistRules::Pending(playlist), None)),
+                Err(_) => Some(PlaylistRules::Pending(playlist)),
             }
         })
         .buffered(RULE_READS)
@@ -683,10 +676,7 @@ async fn read_playlist_rules(
     let mut checks = std::pin::pin!(checks);
     let mut scan = SmartPlaylistScan::default();
     let mut confirmed = 0;
-    while let Some((entry, connection_error)) = checks.next().await {
-        if scan.connection_error.is_none() {
-            scan.connection_error = connection_error;
-        }
+    while let Some(entry) = checks.next().await {
         confirmed += usize::from(matches!(entry, PlaylistRules::Confirmed(_)));
         scan.entries.push(entry);
         if confirmed == ADDED_LIMIT {
@@ -1171,12 +1161,10 @@ mod tests {
         ];
         let scan = smart_playlists(candidates, &rules).await;
         assert!(scan.incomplete());
-        assert_eq!(scan.connection_error(), Some("connection reset"));
         assert_eq!(scan.playlists().collect::<Vec<_>>(), [&smart]);
 
         let scan = scan.retry(&rules).await;
         assert!(!scan.incomplete());
-        assert_eq!(scan.connection_error(), None);
         assert_eq!(scan.playlists().collect::<Vec<_>>(), [&first, &smart]);
         assert_eq!(
             *rules.calls.lock().unwrap(),
@@ -1193,7 +1181,6 @@ mod tests {
 
         assert_eq!(began.elapsed(), RULE_WAIT);
         assert!(scan.incomplete());
-        assert_eq!(scan.connection_error(), None);
         assert_eq!(scan.playlists().collect::<Vec<_>>(), [&smart]);
     }
 }
