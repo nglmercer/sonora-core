@@ -14,7 +14,9 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
-use reqwest::header::CONTENT_TYPE;
+use chardetng::EncodingDetector;
+use encoding_rs::{Encoding, WINDOWS_1251};
+use reqwest::header::{CONTENT_TYPE, HeaderMap};
 use reqwest::{Response, Url};
 use tokio::sync::watch;
 
@@ -69,6 +71,7 @@ pub struct Tuned {
 pub struct Icy {
     /// How many bytes of audio come between two notes, or `None` for a station that sends none.
     every: Option<usize>,
+    charset: Option<&'static Encoding>,
     at: Woven,
     titles: watch::Sender<Option<String>>,
 }
@@ -105,6 +108,7 @@ async fn tune_in(address: &str) -> Result<Tuned> {
             let (sender, titles) = watch::channel(None);
             let icy = Icy {
                 every,
+                charset: metadata_charset(response.headers()),
                 at: Woven::Audio(every.unwrap_or_default()),
                 titles: sender,
             };
@@ -185,7 +189,7 @@ impl Body for Icy {
                     rest = &rest[taken..];
                     *left -= taken;
                     if *left == 0 {
-                        let title = stream_title(held);
+                        let title = stream_title(held, self.charset);
                         self.titles.send_if_modified(|now| {
                             let changed = *now != title;
                             *now = title;
@@ -201,25 +205,64 @@ impl Body for Icy {
 
 /// The `StreamTitle` an ICY note names, trimmed, or `None` when it names none or an empty one.
 /// The value runs to the `';` that closes it, since a title may hold an apostrophe of its own.
-fn stream_title(note: &[u8]) -> Option<String> {
-    let note = text(note);
-    let start = note.find("StreamTitle='")? + "StreamTitle='".len();
+fn stream_title(note: &[u8], charset: Option<&'static Encoding>) -> Option<String> {
+    let note = note.split(|byte| *byte == 0).next()?;
+    let key = b"StreamTitle='";
+    let start = note.windows(key.len()).position(|part| part == key)? + key.len();
     let value = &note[start..];
-    let value = match value.find("';") {
+    let value = match value.windows(2).position(|part| part == b"';") {
         Some(end) => &value[..end],
-        None => value.trim_end_matches('\''),
+        None => value.strip_suffix(b"'").unwrap_or(value),
     };
+    let value = text(value, charset);
     let value = value.trim();
     (!value.is_empty()).then(|| value.to_owned())
 }
 
-/// A note's bytes as text: UTF-8 where they are, else Latin-1, which older servers send.
-fn text(note: &[u8]) -> String {
-    let note = note.split(|byte| *byte == 0).next().unwrap_or_default();
-    match std::str::from_utf8(note) {
-        Ok(text) => text.to_owned(),
-        Err(_) => note.iter().map(|byte| char::from(*byte)).collect(),
+/// Reads a station's metadata charset, with the ICY-specific header taking precedence.
+fn metadata_charset(headers: &HeaderMap) -> Option<&'static Encoding> {
+    fn encoding(label: &str) -> Option<&'static Encoding> {
+        Encoding::for_label_no_replacement(label.trim().trim_matches('"').as_bytes())
     }
+    headers
+        .get("icy-charset")
+        .and_then(|value| encoding(value.to_str().ok()?))
+        .or_else(|| {
+            let kind = headers.get(CONTENT_TYPE)?.to_str().ok()?;
+            kind.split(';').skip(1).find_map(|parameter| {
+                let (name, value) = parameter.split_once('=')?;
+                name.trim()
+                    .eq_ignore_ascii_case("charset")
+                    .then(|| encoding(value))
+                    .flatten()
+            })
+        })
+}
+
+/// Use a declaration or UTF-8 first. Infer Windows-1251 only when the detector identifies it
+/// and there is a Cyrillic word, since isolated Western accents can look like Cyrillic letters.
+fn text(bytes: &[u8], charset: Option<&'static Encoding>) -> String {
+    if let Some(text) = charset
+        .and_then(|charset| charset.decode_without_bom_handling_and_without_replacement(bytes))
+    {
+        return text.into_owned();
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_owned();
+    }
+    let mut detector = EncodingDetector::new();
+    detector.feed(bytes, true);
+    let (guessed, likely) = detector.guess_assess(None, false);
+    if likely
+        && guessed == WINDOWS_1251
+        && let Some(text) = WINDOWS_1251.decode_without_bom_handling_and_without_replacement(bytes)
+        && text
+            .split(|letter: char| !('А'..='я').contains(&letter) && !matches!(letter, 'Ё' | 'ё'))
+            .any(|word| word.chars().count() >= 4)
+    {
+        return text.into_owned();
+    }
+    bytes.iter().map(|byte| char::from(*byte)).collect()
 }
 
 /// Sends the request for `address` and answers once the headers are in. A failure leaves the
@@ -302,4 +345,86 @@ fn first_stream(listed: &str, listing: &Url) -> Option<Url> {
         .filter(|entry| !entry.is_empty())
         .filter_map(|entry| listing.join(entry).ok())
         .find(|address| matches!(address.scheme(), "http" | "https"))
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    use super::*;
+
+    #[test]
+    fn an_unlabelled_title_keeps_utf8_and_western_text_and_infers_russian() {
+        for (note, expected) in [
+            (
+                b"StreamTitle='TAKETAKE - \xcf\xf0\xe0\xe2\xe8\xeb\xe0';\0".as_slice(),
+                "TAKETAKE - Правила",
+            ),
+            ("StreamTitle='Один';".as_bytes(), "Один"),
+            (b"StreamTitle='Bj\xf6rk - J\xf3ga';", "Björk - Jóga"),
+            (b"StreamTitle='Caf\xe9 d\xe9j\xe0 vu';", "Café déjà vu"),
+            (
+                b"StreamTitle='Guns N' Roses';StreamUrl='\xff';",
+                "Guns N' Roses",
+            ),
+        ] {
+            assert_eq!(stream_title(note, None).as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn the_station_can_disambiguate_short_and_western_titles() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            CONTENT_TYPE,
+            "audio/mpeg; Charset=\"windows-1251\"".parse().unwrap(),
+        );
+        assert_eq!(
+            stream_title(b"StreamTitle='\xc4\xe0';", metadata_charset(&headers)).as_deref(),
+            Some("Да")
+        );
+        headers.insert("icy-charset", "ISO-8859-1".parse().unwrap());
+        assert_eq!(
+            stream_title(
+                b"StreamTitle='\xcf\xf0\xe0\xe2\xe8\xeb\xe0';",
+                metadata_charset(&headers)
+            )
+            .as_deref(),
+            Some("Ïðàâèëà")
+        );
+    }
+
+    #[tokio::test]
+    async fn tuning_publishes_the_declared_charset_through_the_title_watch() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", server.local_addr().unwrap());
+        let serving = tokio::spawn(async move {
+            let (mut socket, _) = server.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await.unwrap());
+            }
+            assert!(
+                String::from_utf8(request)
+                    .unwrap()
+                    .to_ascii_lowercase()
+                    .contains("icy-metadata: 1")
+            );
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nicy-metaint: 32768\r\nicy-charset: windows-1251\r\nConnection: close\r\n\r\n").await.unwrap();
+            let mut audio = vec![0; PREROLL];
+            audio.push(2);
+            audio.extend_from_slice(b"StreamTitle='\xc4\xe0';");
+            audio.resize(PREROLL + 33, 0);
+            socket.write_all(&audio).await.unwrap();
+        });
+        let tuned = tune(&address).await.unwrap();
+        let mut titles = tuned.titles();
+        tokio::time::timeout(Duration::from_secs(2), titles.wait_for(Option::is_some))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(titles.borrow().as_deref(), Some("Да"));
+        serving.await.unwrap();
+    }
 }
