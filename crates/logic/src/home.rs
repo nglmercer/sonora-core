@@ -491,7 +491,7 @@ pub fn composed(
             !section
                 .items
                 .iter()
-                .all(|item| matches!(item, GenreItem::Station(_)) && row.items.contains(item))
+                .all(|item| matches!(item, GenreItem::Station(_)) && holds(&row, item))
         })
         .cloned()
         .collect();
@@ -533,16 +533,20 @@ fn extended_stations(shown: &GenreSection, fresh: Option<GenreSection>) -> Genre
         if shelf.items.len() >= ADDED_LIMIT {
             break;
         }
-        let drawn = shelf.items.iter().any(|card| match (card, &item) {
-            (GenreItem::Station(card), GenreItem::Station(item)) => card.id == item.id,
-            (GenreItem::Playlist(card), GenreItem::Playlist(item)) => card.id == item.id,
-            _ => false,
-        });
-        if !drawn {
+        if !holds(&shelf, &item) {
             shelf.items.push(item);
         }
     }
     shelf
+}
+
+/// Whether a card of the same station or playlist is on `shelf`, whatever cover and name it has there.
+fn holds(shelf: &GenreSection, item: &GenreItem) -> bool {
+    shelf.items.iter().any(|card| match (card, item) {
+        (GenreItem::Station(card), GenreItem::Station(item)) => card.id == item.id,
+        (GenreItem::Playlist(card), GenreItem::Playlist(item)) => card.id == item.id,
+        _ => false,
+    })
 }
 
 /// The page [`composed`] makes, before Stations goes on it.
@@ -1051,6 +1055,10 @@ mod tests {
 
     #[test]
     fn a_shelf_of_the_same_stations_gives_way() {
+        let mut recovered = station("a");
+        if let GenreItem::Station(station) = &mut recovered {
+            station.cover = Some("another".to_owned());
+        }
         let section = |title: &str, items: Vec<GenreItem>| GenreSection {
             title: title.to_owned(),
             items,
@@ -1061,7 +1069,7 @@ mod tests {
                 "Picks",
                 vec![station("a"), GenreItem::Playlist(playlist("p", false))],
             ),
-            section("Stations for You", vec![station("b"), station("a")]),
+            section("Stations for You", vec![station("b"), recovered]),
         ];
         let stations = || stations_shelf(true, &[], &feed, &[]);
         let page = composed(&feed, None, &[], None, stations(), None);
