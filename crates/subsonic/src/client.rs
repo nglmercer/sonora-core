@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
@@ -76,8 +77,6 @@ const SUBTITLE_READS: usize = 4;
 /// How long a list waits for its subtitles before it shows without them, since the http client
 /// has no timeout of its own.
 const SUBTITLE_DEADLINE: Duration = Duration::from_secs(5);
-/// Leave time for a failed native sign-in to settle before optional readers give up.
-const NAVIDROME_SIGN_IN_WAIT: Duration = Duration::from_secs(4);
 /// How long a failed native sign-in keeps every feature of the account from trying another. Navidrome
 /// takes five in twenty seconds by default. A reader that tries again after a longer pause gets one.
 const NAVIDROME_SIGN_IN_COOLDOWN: Duration = Duration::from_secs(10);
@@ -105,8 +104,36 @@ type Membership = (Instant, Arc<HashSet<String>>);
 #[derive(Default)]
 struct NavidromeSignIn {
     /// A fresh allocation also distinguishes renewals that return identical token bytes.
-    token: Option<Arc<str>>,
+    token: Option<Arc<NavidromeToken>>,
     retry_after: Option<Instant>,
+}
+
+/// A renewed token keeps its cooldown until the API accepts it. A caller canceled before
+/// reaching the API cannot accidentally clear it, and a late response only marks its own token.
+struct NavidromeToken {
+    value: String,
+    retry_after: Option<Instant>,
+    accepted: AtomicBool,
+}
+
+impl NavidromeToken {
+    fn new(value: String, renewed: bool) -> Arc<Self> {
+        Arc::new(Self {
+            value,
+            retry_after: renewed.then(|| Instant::now() + NAVIDROME_SIGN_IN_COOLDOWN),
+            accepted: AtomicBool::new(false),
+        })
+    }
+
+    fn can_renew(&self, now: Instant) -> bool {
+        self.accepted.load(Ordering::Relaxed) || self.retry_after.is_none_or(|until| now >= until)
+    }
+
+    fn observe(&self, response: &reqwest::Response) {
+        if response.status().is_success() {
+            self.accepted.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -501,7 +528,10 @@ impl SubsonicClient {
     }
 
     /// Gets the account's token, renewing it only if it is the one the request rejected.
-    async fn navidrome_token(&self, rejected: Option<&Arc<str>>) -> Result<Arc<str>> {
+    async fn navidrome_token(
+        &self,
+        rejected: Option<&Arc<NavidromeToken>>,
+    ) -> Result<Arc<NavidromeToken>> {
         let mut sign_in = self.sign_in.lock().await;
         if let Some(token) = sign_in
             .token
@@ -511,16 +541,20 @@ impl SubsonicClient {
             return Ok(token.clone());
         }
         let now = Instant::now();
-        if sign_in.retry_after.is_some_and(|deadline| now < deadline) {
+        if sign_in.retry_after.is_some_and(|deadline| now < deadline)
+            || rejected.is_some_and(|token| !token.can_renew(now))
+        {
             bail!("navidrome sign-in is waiting to retry");
         }
         sign_in.token = None;
         // Reserve the cooldown before awaiting, since a caller can cancel the sign-in.
         sign_in.retry_after = Some(now + NAVIDROME_SIGN_IN_COOLDOWN);
-        let token: Arc<str> = tokio::time::timeout(NAVIDROME_SIGN_IN_WAIT, self.navidrome_login())
-            .await
-            .context("navidrome sign-in took too long")??
-            .into();
+        // Home and subtitles already bound the whole lookup, including sign-in. Let interactive
+        // calls wait for their valid credentials instead of imposing an optional reader's limit.
+        let value = self.navidrome_login().await.inspect_err(|_| {
+            sign_in.retry_after = Some(Instant::now() + NAVIDROME_SIGN_IN_COOLDOWN)
+        })?;
+        let token = NavidromeToken::new(value, rejected.is_some());
         sign_in.token = Some(token.clone());
         sign_in.retry_after = None;
         Ok(token)
@@ -543,15 +577,16 @@ impl SubsonicClient {
             )
         };
         let token = self.navidrome_token(None).await?;
-        let response = build(&token)
+        let response = build(&token.value)
             .send()
             .await
             .context("cannot reach navidrome")?;
         if response.status() != reqwest::StatusCode::UNAUTHORIZED {
+            token.observe(&response);
             return Ok(response);
         }
         let fresh = self.navidrome_token(Some(&token)).await?;
-        let retry = build(&fresh)
+        let retry = build(&fresh.value)
             .send()
             .await
             .context("cannot reach navidrome")?;
@@ -566,6 +601,8 @@ impl SubsonicClient {
                 sign_in.token = None;
                 sign_in.retry_after = Some(Instant::now() + NAVIDROME_SIGN_IN_COOLDOWN);
             }
+        } else {
+            fresh.observe(&retry);
         }
         Ok(retry)
     }
@@ -3136,6 +3173,35 @@ mod smart_tests {
 
     impl Server {
         fn start(playlists: Vec<Value>) -> Self {
+            Self::with_hook(playlists, |_, _| {})
+        }
+
+        fn gated(
+            playlists: Vec<Value>,
+            should_wait: impl Fn(&str, &str) -> bool + Send + 'static,
+        ) -> (
+            Self,
+            tokio::sync::oneshot::Receiver<()>,
+            std::sync::mpsc::Sender<()>,
+        ) {
+            let (seen, arrived) = tokio::sync::oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            let mut seen = Some(seen);
+            let server = Self::with_hook(playlists, move |path, authorization| {
+                if should_wait(path, authorization)
+                    && let Some(seen) = seen.take()
+                {
+                    seen.send(()).ok();
+                    wait.recv_timeout(Duration::from_secs(8)).ok();
+                }
+            });
+            (server, arrived, release)
+        }
+
+        fn with_hook(
+            playlists: Vec<Value>,
+            mut before_response: impl FnMut(&str, &str) + Send + 'static,
+        ) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
             let url = format!("http://{}", listener.local_addr().expect("the address"));
             let requests: Arc<Mutex<Vec<(String, String, String)>>> = Arc::default();
@@ -3180,14 +3246,15 @@ mod smart_tests {
                             path.clone(),
                             body.clone(),
                         ));
+                        before_response(&path, &authorization);
                         let (status, answer) = route(&method, &path, &body, &authorization, &store);
                         let answer = answer.to_string();
-                        write!(
+                        // A canceled client can close this connection before the gate opens.
+                        let _ = write!(
                             stream,
                             "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
                             answer.len()
-                        )
-                        .expect("a response");
+                        );
                     }
                 })
             };
@@ -3364,7 +3431,8 @@ mod smart_tests {
     async fn concurrent_expired_requests_share_one_refresh() {
         let server = Server::start(vec![smart_playlist_json()]);
         let client = server.client();
-        client.sign_in.lock().await.token = Some("expired-token".into());
+        client.sign_in.lock().await.token =
+            Some(NavidromeToken::new("expired-token".into(), false));
         let mut tasks = tokio::task::JoinSet::new();
         for _ in 0..8 {
             let client = client.clone();
@@ -3386,7 +3454,8 @@ mod smart_tests {
         let server = Server::start(vec![smart_playlist_json()]);
         let mut client = server.client();
         client.password = "incorrect".into();
-        client.sign_in.lock().await.token = Some("expired-token".into());
+        client.sign_in.lock().await.token =
+            Some(NavidromeToken::new("expired-token".into(), false));
         assert!(client.smart_playlist("pl-1").await.is_err());
         assert!(client.smart_playlist("pl-1").await.is_err());
         let logins = server
@@ -3419,10 +3488,68 @@ mod smart_tests {
     }
 
     #[tokio::test]
+    async fn canceling_a_refreshed_request_does_not_allow_an_immediate_sign_in() {
+        let (server, arrived, release) =
+            Server::gated(vec![smart_playlist_json()], |path, auth| {
+                path == "/api/playlist/refused" && auth == "Bearer the-token"
+            });
+        let client = server.client();
+        client.sign_in.lock().await.token =
+            Some(NavidromeToken::new("expired-token".into(), false));
+        let background = {
+            let client = client.clone();
+            tokio::spawn(async move { client.smart_playlist("refused").await })
+        };
+        tokio::time::timeout(Duration::from_secs(3), arrived)
+            .await
+            .unwrap()
+            .unwrap();
+        background.abort();
+        assert!(background.await.unwrap_err().is_cancelled());
+        release.send(()).unwrap();
+
+        let error = client.smart_playlist("refused").await.unwrap_err();
+        assert!(error.to_string().contains("waiting to retry"));
+        let logins = server
+            .requests()
+            .iter()
+            .filter(|(_, path, _)| path == "/auth/login")
+            .count();
+        assert_eq!(
+            logins, 1,
+            "cancellation must not let another request immediately renew"
+        );
+        assert!(client.smart_playlist("pl-1").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn creating_a_smart_playlist_waits_for_a_valid_slow_native_sign_in() {
+        let (server, arrived, release) = Server::gated(Vec::new(), |path, _| path == "/auth/login");
+        let client = server.client();
+        let writing = tokio::spawn(async move {
+            let rules = SmartRules::from_wire(&json!({"all": [{"is": {"loved": true}}]})).unwrap();
+            client.create_smart_playlist("Favorites", &rules).await
+        });
+        tokio::time::timeout(Duration::from_secs(3), arrived)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(4_200)).await;
+        release.send(()).unwrap();
+        assert_eq!(writing.await.unwrap().unwrap(), "pl-new");
+        assert!(
+            server
+                .requests()
+                .iter()
+                .any(|(method, path, _)| { method == "POST" && path == "/api/playlist" })
+        );
+    }
+
+    #[tokio::test]
     async fn concurrent_refusals_share_a_refresh_even_if_the_token_bytes_match() {
         let server = Server::start(Vec::new());
         let client = server.client();
-        client.sign_in.lock().await.token = Some("the-token".into());
+        client.sign_in.lock().await.token = Some(NavidromeToken::new("the-token".into(), false));
         let reads = (0..12).map(|_| client.smart_playlist("refused"));
         assert!(
             futures::future::join_all(reads)
