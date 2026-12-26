@@ -6,9 +6,11 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use music::features::{AiMarks, Radio};
+use futures::{StreamExt as _, stream};
+use music::features::{AiMarks, Radio, SmartPlaylists};
 use music::{
-    Album, GenreDetail, GenreItem, GenreSection, ItemId, ReleaseType, SectionLink, Track, TrackId,
+    Album, GenreDetail, GenreItem, GenreSection, ItemId, Playlist, ReleaseType, SectionLink, Track,
+    TrackId,
 };
 
 use crate::ai::drop_marked;
@@ -50,6 +52,12 @@ pub const ADDED_LIMIT: usize = 20;
 /// The Fluent keys the added shelves are titled with, the names of the pages they open.
 pub const RELEASES_TITLE: &str = "nav-releases";
 pub const EDITORS_TITLE: &str = "nav-new";
+
+/// The Fluent key over the shelf of playable stations and smart playlists.
+pub const STATIONS_TITLE: &str = "home-stations";
+
+/// How many smart-playlist rules requests may be in flight at once.
+const RULE_READS: usize = 4;
 
 /// The Fluent key over the shelf of what was played lately. A provider that puts it over a shelf of
 /// its own vouches that the shelf holds what Sonora played too.
@@ -516,6 +524,58 @@ pub fn quick_picks(recent: &[GenreItem], picks: &[GenreItem]) -> Vec<GenreItem> 
         .collect()
 }
 
+/// Read-only is also used for ordinary playlists that the user cannot edit. Ask the rules API
+/// before showing one, keeping the listing order and limiting the number of concurrent reads.
+pub async fn smart_playlists(
+    playlists: Vec<Playlist>,
+    smart: &dyn SmartPlaylists,
+) -> Vec<Playlist> {
+    let mut seen = HashSet::new();
+    let candidates = playlists
+        .into_iter()
+        .filter(|playlist| playlist.read_only && !playlist.name.is_empty())
+        .filter(|playlist| seen.insert(playlist.id.clone()));
+    stream::iter(candidates)
+        .map(|playlist| async move {
+            let detail = smart.smart_playlist(playlist.id.as_str()).await.ok()?;
+            detail.rules.is_some().then_some(playlist)
+        })
+        .buffered(RULE_READS)
+        .filter_map(std::future::ready)
+        .take(ADDED_LIMIT)
+        .collect()
+        .await
+}
+
+/// Collects distinct playable stations from the feed, followed by the verified smart playlists.
+/// The two keep their own card types and playback behavior.
+pub fn stations_shelf(
+    plays_stations: bool,
+    recent: &[GenreItem],
+    sections: &[GenreSection],
+    smart: &[Playlist],
+) -> Option<GenreSection> {
+    let mut seen = HashSet::new();
+    let stations = sections
+        .iter()
+        .flat_map(|section| &section.items)
+        .chain(recent)
+        .filter(|item| {
+            plays_stations
+                && matches!(item, GenreItem::Station(station) if seen.insert(station.id.clone()))
+        })
+        .cloned();
+    let items: Vec<_> = stations
+        .chain(smart.iter().cloned().map(GenreItem::Playlist))
+        .take(ADDED_LIMIT)
+        .collect();
+    (!items.is_empty()).then(|| GenreSection {
+        title: STATIONS_TITLE.to_owned(),
+        items,
+        more: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -524,14 +584,17 @@ mod tests {
 
     use anyhow::Result;
     use async_trait::async_trait;
-    use music::features::Radio;
+    use music::features::{Radio, SmartPlaylists};
+    use music::smart::{SmartPlaylist, SmartPlaylistUpdate, SmartRules};
     use music::{
-        Album, ArtistRef, GenreItem, GenreSection, ItemId, ReleaseType, SectionLink, Track, TrackId,
+        Album, ArtistRef, GenreItem, GenreSection, ItemId, Playlist, ReleaseType, SectionLink,
+        Station, Track, TrackId,
     };
 
     use super::{
         ADDED_LIMIT, ALBUM_COUNT, ALBUM_EVERY, EDITORS_TITLE, LIMIT, NEWEST_TITLE, PLAYED_TITLE,
         RELEASES_TITLE, SIMILAR_COUNT, composed, library_mix, mixed, played_shelf, quick_picks,
+        smart_playlists, stations_shelf,
     };
 
     fn track(name: &str, index: usize, artist: usize) -> Track {
@@ -808,5 +871,87 @@ mod tests {
         let picks = [song.clone(), other.clone(), album.clone()];
         let shown = quick_picks(&[album.clone(), song.clone()], &picks);
         assert_eq!(shown, [album, song, other]);
+    }
+
+    fn playlist(id: &str, read_only: bool) -> Playlist {
+        Playlist {
+            id: ItemId::provider(id),
+            name: id.to_owned(),
+            read_only,
+            ..Playlist::default()
+        }
+    }
+
+    fn station(id: &str) -> GenreItem {
+        GenreItem::Station(Station {
+            id: ItemId::provider(id),
+            name: id.to_owned(),
+            cover: None,
+        })
+    }
+
+    #[test]
+    fn the_shelf_keeps_item_types_and_deduplicates_stations_from_the_feed() {
+        let personal = station("personal");
+        let recent = [personal.clone(), station("recent")];
+        let sections = [GenreSection {
+            items: vec![
+                GenreItem::Playlist(playlist("ordinary", false)),
+                personal.clone(),
+            ],
+            ..GenreSection::default()
+        }];
+        let smart = playlist("from rules", true);
+        let shelf = stations_shelf(true, &recent, &sections, std::slice::from_ref(&smart)).unwrap();
+        assert_eq!(
+            shelf.items,
+            [personal, station("recent"), GenreItem::Playlist(smart)]
+        );
+        assert!(stations_shelf(false, &recent, &sections, &[]).is_none());
+        assert!(stations_shelf(true, &[], &[], &[]).is_none());
+    }
+
+    struct Rules;
+
+    #[async_trait]
+    impl SmartPlaylists for Rules {
+        async fn smart_playlist(&self, id: &str) -> anyhow::Result<SmartPlaylist> {
+            let rules = match id {
+                "plain" => None,
+                "unavailable" => anyhow::bail!("the server did not answer"),
+                "smart" => Some(SmartRules::default()),
+                _ => panic!("unexpected rules lookup: {id}"),
+            };
+            Ok(SmartPlaylist {
+                rules,
+                synced: id == "smart",
+                ..SmartPlaylist::default()
+            })
+        }
+
+        async fn create_smart_playlist(&self, _: &str, _: &SmartRules) -> anyhow::Result<String> {
+            unreachable!();
+        }
+
+        async fn update_smart_playlist(
+            &self,
+            _: &str,
+            _: SmartPlaylistUpdate,
+        ) -> anyhow::Result<SmartPlaylist> {
+            unreachable!();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_read_only_playlist_needs_rules_to_appear() {
+        let smart = playlist("smart", true);
+        let candidates = vec![
+            playlist("manual", false),
+            playlist("plain", true),
+            playlist("unavailable", true),
+            smart.clone(),
+            smart.clone(),
+        ];
+        assert_eq!(smart_playlists(candidates, &Rules).await, [smart]);
     }
 }
