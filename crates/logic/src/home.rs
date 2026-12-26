@@ -462,7 +462,8 @@ fn artist_key(track: &Track) -> &str {
 /// is there twice, and leads the page itself where Sonora has none. `drawn` is the page the
 /// listener looks at. A shelf already drawn there stays where it is with the cards it has, and one
 /// that only arrives now goes to the end, so nothing moves under their eyes. `stations` leads all of
-/// them, and is the one shelf that takes new cards at its end while it is drawn.
+/// them, and is the one shelf that takes new cards at its end while it is drawn. A shelf of
+/// nothing but stations that are all on it gives way to it.
 pub fn composed(
     sections: &[GenreSection],
     played: Option<&GenreSection>,
@@ -477,25 +478,36 @@ pub fn composed(
             .position(|section| section.title == STATIONS_TITLE)?;
         Some((&page[..at], &page[at], &page[at + 1..]))
     });
-    let Some((before, shelf, after)) = shown else {
-        let mut page = led(sections, played, released, editors, drawn);
-        if let Some(shelf) = stations {
-            let at = match drawn {
-                Some(_) => page.len(),
-                None => 0,
-            };
-            page.insert(at, shelf);
-        }
-        return page;
+    let row = match shown {
+        Some((_, shelf, _)) => Some(extended_stations(shelf, stations)),
+        None => stations,
     };
+    let Some(row) = row else {
+        return led(sections, played, released, editors, drawn);
+    };
+    let sections: Vec<GenreSection> = sections
+        .iter()
+        .filter(|section| {
+            !section
+                .items
+                .iter()
+                .all(|item| matches!(item, GenreItem::Station(_)) && row.items.contains(item))
+        })
+        .cloned()
+        .collect();
     // The other shelves know their places on a page without Stations.
-    let others = [before, after].concat();
-    let others = (!others.is_empty()).then_some(others.as_slice());
-    let mut page = led(sections, played, released, editors, others);
-    page.insert(
-        stations_position(before, &page),
-        extended_stations(shelf, stations),
-    );
+    let others = match shown {
+        Some((before, _, after)) => Some([before, after].concat()),
+        None => drawn.map(<[GenreSection]>::to_vec),
+    };
+    let others = others.as_deref().filter(|page| !page.is_empty());
+    let mut page = led(&sections, played, released, editors, others);
+    let at = match (shown, drawn) {
+        (Some((before, ..)), _) => stations_position(before, &page),
+        (None, Some(_)) => page.len(),
+        (None, None) => 0,
+    };
+    page.insert(at, row);
     page
 }
 
@@ -1035,6 +1047,31 @@ mod tests {
         let alone = composed(&[], None, &[], None, stations(), None);
         let page = composed(&feed, None, &[], None, stations(), Some(&alone));
         assert_eq!(titles(&page), [STATIONS_TITLE, "one", "three"]);
+    }
+
+    #[test]
+    fn a_shelf_of_the_same_stations_gives_way() {
+        let section = |title: &str, items: Vec<GenreItem>| GenreSection {
+            title: title.to_owned(),
+            items,
+            more: None,
+        };
+        let feed = [
+            section(
+                "Picks",
+                vec![station("a"), GenreItem::Playlist(playlist("p", false))],
+            ),
+            section("Stations for You", vec![station("b"), station("a")]),
+        ];
+        let stations = || stations_shelf(true, &[], &feed, &[]);
+        let page = composed(&feed, None, &[], None, stations(), None);
+        assert_eq!(titles(&page), [STATIONS_TITLE, "Picks"]);
+        assert_eq!(page[0].items, [station("a"), station("b")]);
+        let again = composed(&feed, None, &[], None, stations(), Some(&page));
+        assert_eq!(again, page);
+        // A provider whose stations do not play keeps its shelf.
+        let page = composed(&feed, None, &[], None, None, None);
+        assert_eq!(titles(&page), ["Picks", "Stations for You"]);
     }
 
     #[test]
