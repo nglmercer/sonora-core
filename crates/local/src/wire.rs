@@ -309,9 +309,10 @@ pub struct Tagged {
     /// The same for the recording's ISRC, which came to the index later.
     #[serde(default)]
     pub isrc_read: bool,
-    /// Older rows may have used an album artist for a folder-derived album.
-    #[serde(default)]
-    pub album_identity_read: bool,
+    /// Older rows lack this field. A false value keeps a legacy album until its other files
+    /// can be checked, including after this file is moved to a differently named folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album_identity_current: Option<bool>,
 }
 
 impl Tagged {
@@ -754,7 +755,7 @@ pub fn track_from_file(
         label,
         musicbrainz_read: true,
         isrc_read: true,
-        album_identity_read: true,
+        album_identity_current: Some(true),
     })
 }
 
