@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,19 +9,23 @@ use async_trait::async_trait;
 use engine::Loudness;
 use futures::{StreamExt as _, stream};
 use music::Library;
+use music::answer::{self, Bounded as _, MOST_ENTRIES};
 use music::cover::{self, CoverLimits};
+use music::editions;
 use music::escape;
 use music::features::{
     CollectionRadio, PlaylistCovers, PlaylistOrder, PlaylistVisibility, Radio, RadioStations,
     ServerShares, SmartPlaylists,
 };
+use music::fitted;
 use music::order;
 use music::smart::SmartPlaylistUpdate;
 use music::{
     Album, AlbumCatalogue, AlbumDetail, Artist, ArtistProfile, Codec, CoverSize, Genre,
     GenreDetail, GenreItem, GenreSection, HomeFeed, ItemId, MediaKind, MusicApi, Playlist,
-    PlaylistDetail, RadioSeed, RadioStation, Report, SUGGESTIONS, SavedArtist, SmartPlaylist,
-    SmartRules, StationDraft, Track, Transcode, UserProfile, distinct_covers, iso_8601_to_epoch,
+    PlaylistDetail, Plays, RadioSeed, RadioStation, Report, SUGGESTIONS, SavedArtist,
+    SmartPlaylist, SmartRules, StationDraft, Track, Transcode, UserProfile, distinct_covers,
+    iso_8601_to_epoch,
 };
 use opensubsonic::api::lists::AlbumListType;
 use opensubsonic::data::{AlbumId3, AlbumWithSongsId3, Child, Genre as SourceGenre};
@@ -42,7 +47,9 @@ const SIMILAR_ARTISTS: usize = 6;
 const SIMILAR_RELEASES: usize = 2;
 const HOME_SONGS: i32 = 25;
 const HOME_ALBUMS: i32 = 12;
-/// How many albums playing an artist reads at once.
+/// How many of the albums played last the history reads its songs from.
+const RECENT_ALBUMS: i32 = 30;
+/// How many albums playing an artist or reading the history asks for at once.
 const ALBUM_READS: usize = 4;
 const LIBRARY_PAGE: i32 = 500;
 /// One page of the library membership walk.
@@ -91,7 +98,7 @@ const PLAYBACK_REPORT: &str = "playbackReport";
 /// does not have to fit in the address.
 const FORM_POST: &str = "formPost";
 /// The edge of a list cover, in pixels.
-const COVER: i32 = 300;
+pub(crate) const COVER: i32 = 300;
 /// The edge of a large cover, wide enough for the fullscreen player on a 2x display. The server
 /// only scales down, so a smaller original comes back as it is. Asking for the original instead
 /// would send whole multi-megabyte scans to every album card.
@@ -100,11 +107,22 @@ const COVER_LARGE: i32 = 1200;
 /// The album ids of the chosen library and when they were read.
 type Membership = (Instant, Arc<HashSet<String>>);
 
+/// Who Navidrome's own API says the listener is.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct NavidromeAccount {
+    /// The name an admin gave the account, which only other people read. Often the username.
+    pub(crate) name: String,
+    /// Whether the account may read the server's list of users.
+    pub(crate) admin: bool,
+}
+
 /// The native token and the earliest retry after a failed or cancelled sign-in.
 #[derive(Default)]
 struct NavidromeSignIn {
     /// A fresh allocation also distinguishes renewals that return identical token bytes.
     token: Option<Arc<NavidromeToken>>,
+    /// Who the last sign-in that went through answered for.
+    account: NavidromeAccount,
     retry_after: Option<Instant>,
 }
 
@@ -139,14 +157,17 @@ impl NavidromeToken {
 #[derive(Clone)]
 pub struct SubsonicClient {
     client: Client,
-    username: String,
+    pub(crate) username: String,
     /// The password Navidrome's own API signs in with, which a playlist picture goes through.
     password: String,
     /// The fixed signature as a query, which every hand-built Subsonic url starts with.
-    signed: String,
+    pub(crate) signed: String,
     /// The server address with no trailing slash.
-    server: String,
+    pub(crate) server: String,
     pub(super) http: reqwest::Client,
+    /// The client Navidrome's own API is asked through, with the password and the token it gave.
+    /// It never follows a redirect off the server.
+    native: reqwest::Client,
     /// The cover art endpoint with the fixed signature already on it. The library client signs
     /// every url afresh, which would give one cover a new url on every conversion and defeat
     /// every image cache between here and the screen.
@@ -191,6 +212,14 @@ impl InFolder for RandomSongsOptions {
     fn in_folders(self, folders: Vec<String>) -> Self {
         self.music_folder_ids(folders)
     }
+}
+
+/// What the listener starred, in the server's order.
+#[derive(Debug, Default)]
+pub(crate) struct Starred {
+    pub(crate) songs: Vec<Track>,
+    pub(crate) albums: Vec<Album>,
+    pub(crate) artists: Vec<SavedArtist>,
 }
 
 /// What the server records about a track that playback wants before the decoder can tell.
@@ -269,7 +298,8 @@ impl SubsonicClient {
             password,
             signed,
             server,
-            http: reqwest::Client::new(),
+            http: unreferred(),
+            native: at_home(),
             covers,
             extensions: Arc::default(),
             folders: libraries.iter().map(i64::to_string).collect(),
@@ -388,14 +418,16 @@ impl SubsonicClient {
 
     /// The server's Navidrome release, asked once per client: `Some(version)` when the ping
     /// names a Navidrome, `None` for any other server or one that cannot be asked.
-    async fn navidrome_release(&self) -> Option<(u32, u32)> {
+    pub(crate) async fn navidrome_release(&self) -> Option<(u32, u32)> {
         *self
             .navidrome
             .get_or_init(|| async {
                 let url = format!("{}/rest/ping?{}", self.server, self.signed);
                 let answer: serde_json::Value = match self.http.get(url).send().await {
-                    Ok(response) => response.json().await.unwrap_or_default(),
+                    Ok(response) => response.json_within().await.unwrap_or_default(),
                     Err(error) => {
+                        // the address signs the listener in, so it stays out of the log
+                        let error = error.without_url();
                         log::info!("subsonic: cannot ask what the server is: {error:#}");
                         return None;
                     }
@@ -469,7 +501,7 @@ impl SubsonicClient {
             .ok()?
             .error_for_status()
             .ok()?;
-        let listed: Vec<serde_json::Value> = response.json().await.ok()?;
+        let listed: Vec<serde_json::Value> = response.json_within().await.ok()?;
         let now = jiff::Timestamp::now();
         let kept = listed
             .iter()
@@ -504,8 +536,8 @@ impl SubsonicClient {
             .map(|share| share.url)
     }
 
-    /// Signs in to Navidrome's own API and answers the token its requests carry.
-    async fn navidrome_login(&self) -> Result<String> {
+    /// Signs in to Navidrome's own API and answers the token its requests carry and whose it is.
+    async fn navidrome_login(&self) -> Result<(String, NavidromeAccount)> {
         let answer: serde_json::Value = self
             .http
             .post(format!("{}/auth/login", self.server))
@@ -518,13 +550,23 @@ impl SubsonicClient {
             .context("cannot reach navidrome's sign-in")?
             .error_for_status()
             .context("navidrome refused the sign-in")?
-            .json()
+            .json_within()
             .await
             .context("navidrome's sign-in answered no json")?;
-        answer["token"]
+        let token = answer["token"]
             .as_str()
-            .map(str::to_owned)
-            .context("navidrome's sign-in answered no token")
+            .context("navidrome's sign-in answered no token")?;
+        let account = NavidromeAccount {
+            name: answer["name"].as_str().unwrap_or_default().to_owned(),
+            admin: answer["isAdmin"].as_bool().unwrap_or(false),
+        };
+        Ok((token.to_owned(), account))
+    }
+
+    /// Who Navidrome says the listener is, signing in first when nothing has yet.
+    pub(crate) async fn navidrome_account(&self) -> Result<NavidromeAccount> {
+        self.navidrome_token(None).await?;
+        Ok(self.sign_in.lock().await.account.clone())
     }
 
     /// Gets the account's token, renewing it only if it is the one the request rejected.
@@ -551,11 +593,12 @@ impl SubsonicClient {
         sign_in.retry_after = Some(now + NAVIDROME_SIGN_IN_COOLDOWN);
         // Home and subtitles already bound the whole lookup, including sign-in. Let interactive
         // calls wait for their valid credentials instead of imposing an optional reader's limit.
-        let value = self.navidrome_login().await.inspect_err(|_| {
+        let (value, account) = self.navidrome_login().await.inspect_err(|_| {
             sign_in.retry_after = Some(Instant::now() + NAVIDROME_SIGN_IN_COOLDOWN)
         })?;
         let token = NavidromeToken::new(value, rejected.is_some());
         sign_in.token = Some(token.clone());
+        sign_in.account = account;
         sign_in.retry_after = None;
         Ok(token)
     }
@@ -571,7 +614,7 @@ impl SubsonicClient {
     ) -> Result<reqwest::Response> {
         let build = |token: &str| {
             prepare(
-                self.http
+                self.native
                     .request(method.clone(), format!("{}{path}", self.server))
                     .header("X-ND-Authorization", format!("Bearer {token}")),
             )
@@ -609,7 +652,7 @@ impl SubsonicClient {
 
     /// Sends a request to Navidrome's own API with an optional json body. A reused token can
     /// lapse while the client is open, so a 401 signs in once more and retries the call.
-    async fn navidrome_send(
+    pub(crate) async fn navidrome_send(
         &self,
         method: reqwest::Method,
         path: &str,
@@ -626,7 +669,7 @@ impl SubsonicClient {
     /// it fainter. The Subsonic API names only the joined title, so the bare titles come from
     /// Navidrome's own API. A name that ends without a closing bracket cannot carry one and is
     /// never asked about. A failure leaves the tracks as they are.
-    async fn mark_subtitles(&self, tracks: &mut [Track]) {
+    pub(crate) async fn mark_subtitles(&self, tracks: &mut [Track]) {
         let ids: Vec<String> = tracks
             .iter()
             .filter(|track| track.name.ends_with([')', ']', '}', '>']))
@@ -697,7 +740,7 @@ impl SubsonicClient {
             .await?
             .error_for_status()
             .context("navidrome refused the song lookup")?
-            .json()
+            .json_within()
             .await
             .context("navidrome answered the song lookup with no json")?;
         Ok(songs
@@ -759,7 +802,7 @@ impl SubsonicClient {
     /// read-only, and an unprocessable body rules the server could not read.
     async fn playlist_refusal(response: reqwest::Response) -> anyhow::Error {
         let status = response.status();
-        let reason = response.text().await.unwrap_or_default();
+        let reason = response.text_within().await.unwrap_or_default();
         let reason = reason.trim();
         let detail = match reason.is_empty() {
             true => String::new(),
@@ -866,9 +909,8 @@ impl SubsonicClient {
             .error_for_status()
             .map_err(reqwest::Error::without_url)
             .context("the server refused the new order")?
-            .json()
+            .json_within()
             .await
-            .map_err(reqwest::Error::without_url)
             .context("the new order answered no json")?;
         let response = &answer["subsonic-response"];
         if response["status"].as_str() != Some("ok") {
@@ -899,9 +941,56 @@ impl SubsonicClient {
         )
     }
 
-    fn song(&self, song: Child) -> Track {
+    pub(crate) fn song(&self, song: Child) -> Track {
         let cover = self.cover(song.cover_art.as_deref(), &song.id);
         wire::track(song, cover)
+    }
+
+    /// Everything the listener starred in the chosen libraries, dated by when they starred it.
+    pub(crate) async fn starred(&self) -> Result<Starred> {
+        let starred = self
+            .client
+            .get_starred2_in(&self.folder_refs())
+            .await
+            .map_err(bare)?;
+        Ok(Starred {
+            songs: starred
+                .song
+                .into_iter()
+                .map(|song| {
+                    let liked = iso_8601_to_epoch(song.starred.as_deref());
+                    let mut track = self.song(song);
+                    track.added_at = liked.or(track.added_at);
+                    track
+                })
+                .collect(),
+            albums: starred
+                .album
+                .into_iter()
+                .map(|album| {
+                    let liked = iso_8601_to_epoch(album.starred.as_deref());
+                    let mut album = self.convert_album(album);
+                    album.added_at = liked.or(album.added_at);
+                    album
+                })
+                .collect(),
+            artists: starred
+                .artist
+                .iter()
+                .map(|artist| {
+                    let cover = self.artist_cover(
+                        artist.cover_art.as_deref(),
+                        artist.artist_image_url.as_deref(),
+                        &artist.id,
+                        COVER,
+                    );
+                    SavedArtist {
+                        added_at: iso_8601_to_epoch(artist.starred.as_deref()),
+                        ..wire::saved_artist(artist, cover)
+                    }
+                })
+                .collect(),
+        })
     }
 
     fn convert_album(&self, source: AlbumId3) -> Album {
@@ -922,8 +1011,9 @@ impl SubsonicClient {
         );
         let year = detail.year.unwrap_or(0);
         Album {
+            explicit: wire::explicit(detail.explicit_status.as_deref()),
             id: ItemId::provider(id),
-            name: detail.name.clone(),
+            name: wire::album_name(&detail.name, detail.version.as_deref()),
             artists,
             artist_refs,
             cover,
@@ -989,9 +1079,13 @@ impl SubsonicClient {
         }
     }
 
-    /// Up to `SUGGESTIONS` of the artist's own albums in the chosen library, without the album
-    /// the page is already showing.
-    async fn more_from_artist(&self, album_id: &str, artist_id: &str) -> Result<Vec<Album>> {
+    /// The other versions of the album the page shows, then up to `SUGGESTIONS` of the artist's
+    /// other albums, each once. Both come from the artist's albums in the chosen library.
+    async fn more_from_artist(
+        &self,
+        album_id: &str,
+        artist_id: &str,
+    ) -> Result<(Vec<Album>, Vec<Album>)> {
         let held = self.library_albums().await?;
         let detail = self
             .client
@@ -999,14 +1093,19 @@ impl SubsonicClient {
             .await
             .map_err(bare)
             .with_context(|| format!("cannot load more from artist {artist_id}"))?;
-        Ok(detail
+        let mut releases: Vec<Album> = detail
             .album
             .into_iter()
             .filter(|album| held.as_ref().is_none_or(|held| held.contains(&album.id)))
             .map(|album| self.convert_album(album))
-            .filter(|album| album.id.as_str() != album_id)
-            .take(SUGGESTIONS)
-            .collect())
+            .collect();
+        let shown = ItemId::provider(album_id);
+        let versions = editions::versions(&releases, &shown);
+        releases
+            .retain(|album| album.id != shown && !versions.iter().any(|held| held.id == album.id));
+        let mut more = editions::distinct(releases);
+        more.truncate(SUGGESTIONS);
+        Ok((versions, more))
     }
 
     /// Up to `SUGGESTIONS` artists the server lists as similar, for the rail's artists tab.
@@ -1036,9 +1135,9 @@ impl SubsonicClient {
             .collect())
     }
 
-    /// A few albums each from the first similar artists, skipping the page's own album and
-    /// anything outside the chosen library. This is the cross-artist half of the rail. One
-    /// artist failing only shortens the rail, and an unreadable library leaves it empty.
+    /// A few albums each from the first similar artists, every one once, skipping the page's own
+    /// album and anything outside the chosen library. This is the cross-artist half of the rail.
+    /// One artist failing only shortens the rail, and an unreadable library leaves it empty.
     async fn similar_releases(&self, album_id: &str, similar: &[SavedArtist]) -> Vec<Album> {
         let held = match self.library_albums().await {
             Ok(held) => held,
@@ -1061,12 +1160,15 @@ impl SubsonicClient {
                         return None;
                     }
                 };
+                let releases = detail
+                    .album
+                    .into_iter()
+                    .filter(|album| held.as_ref().is_none_or(|held| held.contains(&album.id)))
+                    .map(|album| client.convert_album(album))
+                    .collect();
                 Some(
-                    detail
-                        .album
+                    editions::distinct(releases)
                         .into_iter()
-                        .filter(|album| held.as_ref().is_none_or(|held| held.contains(&album.id)))
-                        .map(|album| client.convert_album(album))
                         .filter(|album| album.id.as_str() != album_id)
                         .take(SIMILAR_RELEASES)
                         .collect::<Vec<Album>>(),
@@ -1133,7 +1235,8 @@ impl MusicApi for SubsonicClient {
             .map_err(bare)
             .ok()
             .and_then(|info| info.biography)
-            .filter(|bio| !bio.trim().is_empty());
+            .filter(|bio| !bio.trim().is_empty())
+            .map(fitted::prose);
 
         // Under a chosen library, the top songs and the artist's albums keep only what sits on
         // the library's own albums. This also drops the copy of an album that another library
@@ -1246,22 +1349,11 @@ impl MusicApi for SubsonicClient {
     }
 
     async fn saved_tracks(&self) -> Result<Vec<Track>> {
-        let starred = self
-            .client
-            .get_starred2_in(&self.folder_refs())
+        let mut tracks = self
+            .starred()
             .await
-            .map_err(bare)
-            .context("cannot load the starred songs")?;
-        let mut tracks = starred
-            .song
-            .into_iter()
-            .map(|song| {
-                let liked = iso_8601_to_epoch(song.starred.as_deref());
-                let mut track = self.song(song);
-                track.added_at = liked.or(track.added_at);
-                track
-            })
-            .collect::<Vec<_>>();
+            .context("cannot load the starred songs")?
+            .songs;
         self.mark_subtitles(&mut tracks).await;
         Ok(tracks)
     }
@@ -1269,6 +1361,7 @@ impl MusicApi for SubsonicClient {
     /// Every song on the server. An empty `search3` query lists the whole library on
     /// OpenSubsonic servers, a page at a time.
     async fn all_tracks(&self) -> Result<Vec<Track>> {
+        let mut paged = Paged::default();
         let mut tracks = Vec::new();
         let mut offset = 0i32;
         loop {
@@ -1288,9 +1381,20 @@ impl MusicApi for SubsonicClient {
                 .map_err(bare)
                 .context("cannot load the songs")?;
             let fetched = page.song.len();
-            tracks.extend(page.song.into_iter().map(|song| self.song(song)));
+            let ids: Vec<String> = page.song.iter().map(|song| song.id.clone()).collect();
+            let (fresh, turn) = paged.absorb(&ids);
+            tracks.extend(
+                page.song
+                    .into_iter()
+                    .zip(fresh)
+                    .filter(|(_, fresh)| *fresh)
+                    .map(|(song, _)| self.song(song)),
+            );
             if fetched < LIBRARY_PAGE as usize {
                 break;
+            }
+            if matches!(turn, Turn::Stalled) || tracks.len() >= MOST_ENTRIES {
+                return Err(answer::endless());
             }
             offset += fetched as i32;
         }
@@ -1378,6 +1482,33 @@ impl MusicApi for SubsonicClient {
             .with_context(|| format!("cannot record a play of {track_id}"))
     }
 
+    async fn recently_played(&self) -> Result<Vec<Track>> {
+        Ok(self.recently_played_page(None).await?.tracks)
+    }
+
+    /// Subsonic lists albums by when they were last played but not songs, so the songs are read
+    /// from those albums. OpenSubsonic servers say when each song was last played, which makes
+    /// one play per song. Any other server names no times and leaves the list empty.
+    async fn recently_played_page(&self, from: Option<&str>) -> Result<Plays> {
+        if from.is_some() {
+            return Ok(Plays::default());
+        }
+        let options = AlbumListOptions::new().size(RECENT_ALBUMS);
+        let albums = self
+            .client
+            .get_album_list2(AlbumListType::Recent, &self.scoped(options))
+            .await
+            .map_err(bare)
+            .context("cannot load the recently played albums")?;
+        let ids = albums.into_iter().map(|album| album.id).collect();
+        let songs = self.songs_of(ids).await;
+        Ok(Plays {
+            tracks: self.last_played(&songs),
+            next: None,
+            dated: true,
+        })
+    }
+
     async fn playlists(&self) -> Result<Vec<Playlist>> {
         Ok(self
             .client
@@ -1458,25 +1589,15 @@ impl MusicApi for SubsonicClient {
     }
 
     async fn saved_albums(&self) -> Result<Vec<Album>> {
-        let starred = self
-            .client
-            .get_starred2_in(&self.folder_refs())
+        Ok(self
+            .starred()
             .await
-            .map_err(bare)
-            .context("cannot load the starred albums")?;
-        Ok(starred
-            .album
-            .into_iter()
-            .map(|album| {
-                let liked = iso_8601_to_epoch(album.starred.as_deref());
-                let mut album = self.convert_album(album);
-                album.added_at = liked.or(album.added_at);
-                album
-            })
-            .collect())
+            .context("cannot load the starred albums")?
+            .albums)
     }
 
     async fn all_albums(&self) -> Result<Vec<Album>> {
+        let mut paged = Paged::default();
         let mut albums = Vec::new();
         let mut offset = 0i32;
         loop {
@@ -1490,9 +1611,19 @@ impl MusicApi for SubsonicClient {
                 .map_err(bare)
                 .context("cannot load the albums")?;
             let fetched = page.len();
-            albums.extend(page.into_iter().map(|album| self.convert_album(album)));
-            if fetched == 0 {
+            let ids: Vec<String> = page.iter().map(|album| album.id.clone()).collect();
+            let (fresh, turn) = paged.absorb(&ids);
+            albums.extend(
+                page.into_iter()
+                    .zip(fresh)
+                    .filter(|(_, fresh)| *fresh)
+                    .map(|(album, _)| self.convert_album(album)),
+            );
+            if matches!(turn, Turn::End) {
                 break;
+            }
+            if matches!(turn, Turn::Stalled) || albums.len() >= MOST_ENTRIES {
+                return Err(answer::endless());
             }
             offset += fetched as i32;
         }
@@ -1506,28 +1637,11 @@ impl MusicApi for SubsonicClient {
     }
 
     async fn saved_artists(&self) -> Result<Vec<SavedArtist>> {
-        let starred = self
-            .client
-            .get_starred2_in(&self.folder_refs())
+        Ok(self
+            .starred()
             .await
-            .map_err(bare)
-            .context("cannot load the starred artists")?;
-        Ok(starred
-            .artist
-            .iter()
-            .map(|artist| {
-                let cover = self.artist_cover(
-                    artist.cover_art.as_deref(),
-                    artist.artist_image_url.as_deref(),
-                    &artist.id,
-                    COVER,
-                );
-                SavedArtist {
-                    added_at: iso_8601_to_epoch(artist.starred.as_deref()),
-                    ..wire::saved_artist(artist, cover)
-                }
-            })
-            .collect())
+            .context("cannot load the starred artists")?
+            .artists)
     }
 
     async fn all_artists(&self) -> Result<Vec<SavedArtist>> {
@@ -1615,8 +1729,10 @@ impl MusicApi for SubsonicClient {
         if let Err(error) = &similar {
             log::warn!("subsonic: cannot read similar artists: {error:#}");
         }
-        let (more_by, similar) = (more_by.unwrap_or_default(), similar.unwrap_or_default());
-        let mut seen = HashSet::new();
+        let (versions, more_by) = more_by.unwrap_or_default();
+        let similar = similar.unwrap_or_default();
+        // An album two artists made is listed under both, and so are its versions.
+        let mut seen: HashSet<ItemId> = versions.iter().map(|album| album.id.clone()).collect();
         let mut liked: Vec<Album> = more_by
             .into_iter()
             .filter(|album| seen.insert(album.id.clone()))
@@ -1632,6 +1748,7 @@ impl MusicApi for SubsonicClient {
             }
         }
         Ok(AlbumCatalogue {
+            versions,
             also_like: liked,
             similar,
         })
@@ -1731,7 +1848,10 @@ impl MusicApi for SubsonicClient {
             .unwrap_or_default();
 
         let added = self
-            .album_list(AlbumListType::Newest, AlbumListOptions::new())
+            .album_list(
+                AlbumListType::Newest,
+                AlbumListOptions::new().size(HOME_ALBUMS),
+            )
             .await;
         // `byYear` counts down when `fromYear` is the later year, so the newest releases come
         // first. 1900 is the floor Subsonic clients use for "every year".
@@ -1739,11 +1859,17 @@ impl MusicApi for SubsonicClient {
         let releases = self
             .album_list(
                 AlbumListType::ByYear,
-                AlbumListOptions::new().from_year(this_year).to_year(1900),
+                AlbumListOptions::new()
+                    .size(HOME_ALBUMS)
+                    .from_year(this_year)
+                    .to_year(1900),
             )
             .await;
         let frequent = self
-            .album_list(AlbumListType::Frequent, AlbumListOptions::new())
+            .album_list(
+                AlbumListType::Frequent,
+                AlbumListOptions::new().size(HOME_ALBUMS),
+            )
             .await;
 
         let mut sections = Vec::new();
@@ -1978,7 +2104,7 @@ impl PlaylistCovers for SubsonicClient {
             .await?;
         let status = response.status();
         if !status.is_success() {
-            let reason = response.text().await.unwrap_or_default();
+            let reason = response.text_within().await.unwrap_or_default();
             anyhow::bail!(
                 "navidrome refused the cover with {status}: {}",
                 reason.trim()
@@ -2007,7 +2133,7 @@ impl SmartPlaylists for SubsonicClient {
             return Err(Self::playlist_refusal(response).await);
         }
         let value: serde_json::Value = response
-            .json()
+            .json_within()
             .await
             .context("navidrome answered no json for the playlist")?;
         Ok(self.read_smart_playlist(&value)?)
@@ -2034,7 +2160,7 @@ impl SmartPlaylists for SubsonicClient {
             return Err(Self::playlist_refusal(response).await);
         }
         let value: serde_json::Value = response
-            .json()
+            .json_within()
             .await
             .context("navidrome answered no json for the new playlist")?;
         value["id"]
@@ -2071,7 +2197,7 @@ impl SmartPlaylists for SubsonicClient {
             return Err(Self::playlist_refusal(response).await);
         }
         let value: serde_json::Value = response
-            .json()
+            .json_within()
             .await
             .context("navidrome answered no json for the saved playlist")?;
         Ok(self.read_smart_playlist(&value)?)
@@ -2117,7 +2243,11 @@ impl RadioStations for SubsonicClient {
                     .filter(|art| !art.is_empty())
                     .and_then(|art| self.cover_url(&art, COVER)),
                 id: station.id,
-                name: station.name,
+                name: {
+                    let mut name = station.name;
+                    fitted::name(&mut name);
+                    name
+                },
                 address: station.stream_url,
                 homepage: station.home_page_url.filter(|url| !url.trim().is_empty()),
                 cover: None,
@@ -2178,17 +2308,52 @@ impl SubsonicClient {
         Ok(())
     }
 
-    /// One Home shelf of albums, `HOME_ALBUMS` long, from `getAlbumList2` with the caller's
-    /// extra options. A failed request is an empty shelf, which Home leaves out.
-    async fn album_list(
+    /// The songs of the albums `ids`, unordered. An album that cannot be read is left out.
+    pub(crate) async fn songs_of(&self, ids: Vec<String>) -> Vec<Child> {
+        stream::iter(ids)
+            .map(|id| async move { self.client.get_album(&id).await })
+            .buffer_unordered(ALBUM_READS)
+            .filter_map(|album| async {
+                album
+                    .map_err(|error| {
+                        log::warn!("subsonic: cannot read a played album: {}", bare(error));
+                    })
+                    .ok()
+            })
+            .flat_map(|album| stream::iter(album.song))
+            .collect()
+            .await
+    }
+
+    /// Those of `songs` the server knows a play of, the one played last first and each dated by
+    /// that play. Only an OpenSubsonic server says when.
+    pub(crate) fn last_played(&self, songs: &[Child]) -> Vec<Track> {
+        let mut played: Vec<(i64, &Child)> = songs
+            .iter()
+            .filter_map(|song| Some((iso_8601_to_epoch(song.played.as_deref())?, song)))
+            .collect();
+        played.sort_by_key(|(at, _)| Reverse(*at));
+        played
+            .into_iter()
+            .map(|(at, song)| Track {
+                added_at: Some(at),
+                ..self.song(song.clone())
+            })
+            .collect()
+    }
+
+    /// One shelf of albums from `getAlbumList2` with the caller's options, its length among them.
+    /// A failed request is an empty shelf, which the page leaves out.
+    pub(crate) async fn album_list(
         &self,
-        kind: opensubsonic::api::lists::AlbumListType,
+        kind: AlbumListType,
         options: AlbumListOptions,
     ) -> Vec<Album> {
         self.client
-            .get_album_list2(kind, &self.scoped(options.size(HOME_ALBUMS)))
+            .get_album_list2(kind, &self.scoped(options))
             .await
             .map_err(bare)
+            .inspect_err(|error| log::warn!("subsonic: cannot load a shelf of albums: {error}"))
             .map(|albums| {
                 albums
                     .into_iter()
@@ -2286,9 +2451,8 @@ impl SubsonicClient {
             .error_for_status()
             .map_err(reqwest::Error::without_url)
             .with_context(|| format!("the server refused the genre {genre_id}"))?
-            .json()
+            .json_within()
             .await
-            .map_err(reqwest::Error::without_url)
             .with_context(|| format!("the genre {genre_id} answered no json"))?;
         let response = &answer["subsonic-response"];
         if response["status"].as_str() != Some("ok") {
@@ -2377,7 +2541,7 @@ impl SubsonicClient {
         };
         let duration = song
             .duration
-            .map(|seconds| Duration::from_secs(u64::try_from(seconds).unwrap_or(0)));
+            .map(|seconds| music::length(Duration::from_secs(u64::try_from(seconds).unwrap_or(0))));
         let loudness = song.replay_gain.and_then(|gain| {
             let (gain, peak) = match gain.track_gain {
                 Some(track) => (track, gain.track_peak),
@@ -2437,9 +2601,11 @@ pub fn thumbnail_at(url: &str, edge: u32) -> Option<String> {
 }
 
 fn source_genre(source: SourceGenre) -> Genre {
-    let name = source.name;
+    let mut name = source.name;
+    let id = ItemId::provider(name.clone());
+    fitted::name(&mut name);
     Genre {
-        id: ItemId::provider(name.clone()),
+        id,
         name,
         cover: None,
     }
@@ -2493,6 +2659,24 @@ fn release(version: &str) -> Option<(u32, u32)> {
 
 /// Drops the request url from a transport error. Every Subsonic url carries the user name and a
 /// token and salt that sign in to the server for as long as the password stands.
+/// A client that never names the page it came from, since a signed address would hand the account to
+/// wherever the server redirects.
+fn unreferred() -> reqwest::Client {
+    reqwest::Client::builder()
+        .referer(false)
+        .build()
+        .unwrap_or_default()
+}
+
+/// A client that stays on the server it asks.
+fn at_home() -> reqwest::Client {
+    reqwest::Client::builder()
+        .referer(false)
+        .redirect(music::link::same_host())
+        .build()
+        .unwrap_or_default()
+}
+
 fn bare(error: opensubsonic::Error) -> opensubsonic::Error {
     match error {
         opensubsonic::Error::Http(error) => opensubsonic::Error::Http(error.without_url()),
@@ -2775,6 +2959,15 @@ mod tests {
                 )
             }
             "getStarred2" => r#""starred2": {"song": [], "album": [], "artist": []}"#.to_owned(),
+            "getAlbumList2" if target.contains("type=recent") => {
+                r#""albumList2": {"album": [{"id": "al-in", "name": "Morning View"}, {"id": "al-out", "name": "Science"}]}"#.to_owned()
+            }
+            "getAlbum" if target.contains("id=al-in") => {
+                r#""album": {"id": "al-in", "name": "Morning View", "song": [{"id": "s-old", "isDir": false, "title": "Mexico", "played": "2026-12-01T10:00:00Z"}, {"id": "s-never", "isDir": false, "title": "Warning"}]}"#.to_owned()
+            }
+            "getAlbum" if target.contains("id=al-out") => {
+                r#""album": {"id": "al-out", "name": "Science", "song": [{"id": "s-new", "isDir": false, "title": "Vitamin", "played": "2026-12-02T10:00:00.5Z"}]}"#.to_owned()
+            }
             "getAlbumList2" => r#""albumList2": {"album": []}"#.to_owned(),
             "getArtists" => r#""artists": {"index": []}"#.to_owned(),
             "search3" => r#""searchResult3": {"song": [], "album": [], "artist": []}"#.to_owned(),
@@ -2839,6 +3032,19 @@ mod tests {
         assert!(logo.contains("/rest/getCoverArt") && logo.contains("id=ra-ra-1_6740a1f0"));
         assert_eq!(stations[0].cover, None);
         assert_eq!(stations[1].server_cover, None);
+    }
+
+    #[tokio::test]
+    async fn the_history_lists_played_songs_newest_first() {
+        let stub = Stub::start().await;
+        let plays = stub.client(None).recently_played_page(None).await.unwrap();
+        let heard: Vec<_> = plays
+            .tracks
+            .iter()
+            .map(|track| (track.provider_id().unwrap(), track.added_at.unwrap()))
+            .collect();
+        assert_eq!(heard, [("s-new", 1_796_205_600), ("s-old", 1_796_119_200)]);
+        assert!(plays.dated);
     }
 
     /// Every browsing, searching, starring, genre and home call the scope belongs on sends it.
@@ -3290,7 +3496,10 @@ mod smart_tests {
         if path == "/auth/login" {
             let credentials: Value = serde_json::from_str(body).unwrap_or_default();
             return match credentials["password"].as_str() {
-                Some("secret") => (200, json!({"token": "the-token", "id": "u1"})),
+                Some("secret") => (
+                    200,
+                    json!({"token": "the-token", "id": "u1", "name": "Listener", "isAdmin": true}),
+                ),
                 _ => (401, json!({"error": "invalid credentials"})),
             };
         }
@@ -3520,6 +3729,19 @@ mod smart_tests {
             "cancellation must not let another request immediately renew"
         );
         assert!(client.smart_playlist("pl-1").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn native_account_details_are_kept_with_the_cached_token() {
+        let server = Server::start(Vec::new());
+        let client = server.client();
+        for _ in 0..2 {
+            let account = client.navidrome_account().await.unwrap();
+            assert_eq!(account.name, "Listener");
+            assert!(account.admin);
+        }
+        assert_eq!(server.requests().len(), 1);
+        assert_eq!(server.requests()[0].1, "/auth/login");
     }
 
     #[tokio::test]

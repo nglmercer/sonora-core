@@ -9,7 +9,7 @@ use std::time::Duration;
 use music::features::BannerShape;
 use music::{
     Album, ArtistProfile, ArtistRef, Comment, Contributor, Credit, Engagement, Genre, GenreItem,
-    ItemId, Playlist, ReleaseDate, ReleaseType, SavedArtist, Track, TrackId, TrackMeta,
+    ItemId, Playlist, ReleaseDate, ReleaseType, SavedArtist, Track, TrackId, TrackMeta, UserDetail,
     UserProfile, calendar,
 };
 use serde_json::Value;
@@ -70,6 +70,7 @@ pub(crate) fn profile(me: &Value) -> UserProfile {
         .unwrap_or_default()
         .to_owned();
     UserProfile {
+        page: Some(id.clone()).filter(|id| !id.is_empty()),
         id,
         display_name: name,
         avatar: text(me, "avatar_url").map(str::to_owned),
@@ -162,7 +163,7 @@ pub(crate) fn track(value: &Value) -> Option<Track> {
             .or_else(|| millis(value, "duration"))
             .unwrap_or_default(),
         release_date: released.and_then(ReleaseDate::parse),
-        explicit: publisher["explicit"].as_bool().unwrap_or(false),
+        explicit: explicit(value),
         genres: shown(value, "genre")
             .map(|genre| vec![genre.to_owned()])
             .unwrap_or_default(),
@@ -175,6 +176,13 @@ pub(crate) fn track(value: &Value) -> Option<Track> {
         .into(),
         ..Track::default()
     })
+}
+
+/// Whether the publisher marks the track explicit. A [`stub`] says nothing and is not.
+fn explicit(track: &Value) -> bool {
+    track["publisher_metadata"]["explicit"]
+        .as_bool()
+        .unwrap_or(false)
 }
 
 /// Whether the account hears the whole track. api-v2 answers each account with its own
@@ -266,7 +274,7 @@ pub(crate) fn playlist(value: &Value, me: &str) -> Option<Playlist> {
 }
 
 /// A playlist SoundCloud makes itself, such as a station, a mix or a genre chart. It picks its
-/// own tracks, so nobody adds or moves any.
+/// own tracks, so nobody adds or moves any, and it belongs to no account.
 pub(crate) fn system_playlist(value: &Value) -> Option<Playlist> {
     let urn = text(value, "urn")
         .or_else(|| text(value, "id"))
@@ -289,7 +297,6 @@ pub(crate) fn system_playlist(value: &Value) -> Option<Playlist> {
             .or_else(|| text(maker, "username"))
             .unwrap_or_default()
             .to_owned(),
-        owner_id: id(&maker["id"]).unwrap_or_default(),
         public: value["is_public"].as_bool().unwrap_or(true),
         cover: artwork(value, LISTED).or_else(|| {
             text(value, "calculated_artwork_url")
@@ -314,7 +321,7 @@ pub(crate) fn is_album(value: &Value) -> bool {
 }
 
 /// A release: on SoundCloud an album, an EP, a single or a compilation is a playlist that says
-/// which it is.
+/// which it is. It counts as explicit when one of the songs it lists in full does.
 pub(crate) fn album(value: &Value) -> Option<Album> {
     let user = &value["user"];
     let released = shown(value, "release_date")
@@ -339,6 +346,7 @@ pub(crate) fn album(value: &Value) -> Option<Album> {
         track_count: count(value),
         release_date: released,
         label: shown(value, "label_name").unwrap_or_default().to_owned(),
+        explicit: rows(&value["tracks"]).iter().any(explicit),
         ..Album::default()
     })
 }
@@ -397,6 +405,7 @@ pub(crate) fn single(value: &Value) -> Option<Album> {
         year: track.release_date.map_or(0, |date| date.year() as i32),
         track_count: 1,
         release_date: track.release_date,
+        explicit: track.explicit,
         ..Album::default()
     })
 }
@@ -418,6 +427,36 @@ pub(crate) fn artist_profile(user: &Value) -> ArtistProfile {
         cover_large: avatar(user, LARGE),
         biography: shown(user, "description").map(str::to_owned),
     }
+}
+
+/// A user's account page, without what the listener's own session adds to it.
+pub(crate) fn account(user: &Value) -> Option<UserDetail> {
+    let who = Contributor {
+        avatar: avatar(user, LISTED),
+        ..person(user)?
+    };
+    // the page of someone who uploaded nothing says no more than their profile
+    let uploads = user["track_count"].as_u64().unwrap_or_default();
+    Some(UserDetail {
+        handle: shown(user, "permalink")
+            .filter(|handle| !handle.eq_ignore_ascii_case(&who.name))
+            .map(str::to_owned),
+        about: shown(user, "description").map(str::to_owned),
+        url: shown(user, "permalink_url").map(str::to_owned),
+        banner: banner(user),
+        followers: user["followers_count"].as_u64(),
+        following: user["followings_count"].as_u64(),
+        artist: item(&user["id"]).filter(|_| uploads > 0),
+        who,
+        ..UserDetail::default()
+    })
+}
+
+/// What a row of a user's likes or reposts wraps: a track, a playlist or a release.
+pub(crate) fn wrapped(row: &Value, me: &str) -> Option<GenreItem> {
+    ["track", "playlist"]
+        .iter()
+        .find_map(|kind| genre_item(&row[*kind], me))
 }
 
 /// The wide picture a user put across the top of their profile.
@@ -547,7 +586,9 @@ fn count(value: &Value) -> u32 {
 
 /// A length in milliseconds.
 fn millis(value: &Value, key: &str) -> Option<Duration> {
-    value[key].as_u64().map(Duration::from_millis)
+    value[key]
+        .as_u64()
+        .map(|millis| music::length(Duration::from_millis(millis)))
 }
 
 /// A string field worth showing: present and not blank.
@@ -661,23 +702,26 @@ fn artist_names(credited: &str) -> Vec<String> {
     names
 }
 
-/// A name with the artists it features split off, as in "Drake feat. Rihanna".
+/// A name with the artists it features split off, as in "Drake feat. Rihanna". The marks past
+/// `MOST_FEATURED` stay in the last name, since an uploader can write as many as fit.
 fn featured(part: &str) -> Vec<&str> {
+    const MOST_FEATURED: usize = 50;
     const MARKS: [&str; 4] = [" feat. ", " ft. ", " featuring ", " feat "];
     // an ascii lowercase copy keeps every byte where it was
     let lower = part.to_ascii_lowercase();
-    let cut = MARKS
-        .iter()
-        .filter_map(|mark| lower.find(mark).map(|at| (at, mark.len())))
-        .min_by_key(|(at, _)| *at);
-    match cut {
-        Some((at, len)) => {
-            let mut names = vec![&part[..at]];
-            names.extend(featured(&part[at + len..]));
-            names
-        }
-        _ => vec![part],
+    let mut names = Vec::new();
+    let mut from = 0;
+    while names.len() < MOST_FEATURED
+        && let Some((at, len)) = MARKS
+            .iter()
+            .filter_map(|mark| lower[from..].find(mark).map(|at| (at, mark.len())))
+            .min_by_key(|(at, _)| *at)
+    {
+        names.push(&part[from..from + at]);
+        from += at + len;
     }
+    names.push(&part[from..]);
+    names
 }
 
 /// Whether two names are the same artist, whatever their case and punctuation.

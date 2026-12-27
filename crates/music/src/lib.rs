@@ -4,6 +4,7 @@
 //! one, so `state` and `views` depend on the contract and never on a provider.
 
 pub mod ai_lists;
+pub mod answer;
 pub mod calendar;
 pub mod cenc;
 pub mod challenge;
@@ -11,8 +12,10 @@ pub mod connect;
 pub mod cover;
 pub mod credentials;
 pub mod drm;
+pub mod editions;
 pub mod escape;
 pub mod features;
+pub mod fitted;
 pub mod hls;
 mod item_id;
 pub mod link;
@@ -20,6 +23,7 @@ mod models;
 pub mod order;
 pub mod picture;
 pub mod potoken;
+mod profile;
 pub mod progress;
 mod redact;
 pub mod smart;
@@ -50,13 +54,14 @@ pub use models::{
     Album, AlbumCatalogue, AlbumDetail, Arrival, Artist, ArtistCatalogue, ArtistProfile, ArtistRef,
     Comment, Contributor, CoverOrigin, CoverSize, Credit, CreditSection, Engagement, Fan, Fans,
     Featured, Filed, Found, Genre, GenreDetail, GenreItem, GenreSection, HomeFeed,
-    ImportedPlaylist, Lyrics, LyricsAttribution, LyricsHit, LyricsLane, LyricsLine, LyricsQuery,
-    LyricsSubmitter, LyricsWord, Meta, Mixed, MusicBrainzRelease, OutlineEntry, PinOutcome,
-    PinTarget, PinTargetKind, Playlist, PlaylistDetail, PlaylistFolder, Plays, RadioStation,
-    ReleaseType, RomanizedText, SavedArtist, ScanDepth, ScanReport, SectionLink, SkipSegment,
-    Station, StationDraft, Track, TrackKey, TrackMeta, TrackNotes, TrackTags, UpcomingRelease,
-    UserDetail, UserProfile, Voice, WritingSystem, newest_first, share_text,
+    ImportedPlaylist, LONGEST_TRACK, Lyrics, LyricsAttribution, LyricsHit, LyricsLane, LyricsLine,
+    LyricsQuery, LyricsSubmitter, LyricsWord, Meta, Mixed, MusicBrainzRelease, OutlineEntry,
+    PinOutcome, PinTarget, PinTargetKind, Playlist, PlaylistDetail, PlaylistFolder, Plays,
+    RadioStation, ReleaseType, RomanizedText, SavedArtist, ScanDepth, ScanReport, SectionLink,
+    SkipSegment, Station, StationDraft, Track, TrackKey, TrackMeta, TrackNotes, TrackTags,
+    UpcomingRelease, UserProfile, Voice, WritingSystem, length, newest_first, share_text,
 };
+pub use profile::{Circle, Follower, SHELF, UserDetail, UserShelf, UserShelfKind};
 pub use redact::redact;
 pub use smart::{
     Condition, FieldKind, Operand, OperandShape, Operator, Problem, Rule, RuleGroup, RuleProblem,
@@ -186,6 +191,16 @@ pub struct Stream {
     pub shuffle: bool,
 }
 
+impl Stream {
+    /// How long a track has to play to count as a listen, unless it ran to its end before that.
+    const LISTENED: Duration = Duration::from_secs(30);
+
+    /// Whether the stream is long enough to count as a listen where a provider lists plays.
+    pub fn counts(&self) -> bool {
+        self.played >= Self::LISTENED || self.stopped == Cause::Finished
+    }
+}
+
 #[async_trait]
 pub trait MusicApi: Send + Sync {
     /// Diagnostics and reconciled moves from the last local scan, empty for streaming sources.
@@ -232,10 +247,6 @@ pub trait MusicApi: Send + Sync {
     }
 
     async fn profile(&self) -> Result<UserProfile>;
-
-    async fn user(&self, _user_id: &str) -> Result<UserDetail> {
-        anyhow::bail!("user profiles are not supported")
-    }
 
     /// How listeners took to the track `track_id`. A provider that counts nothing answers
     /// nothing known.
@@ -1009,7 +1020,8 @@ pub trait Player: Send + Sync {
     fn preload(&self, track_id: &TrackId, segue: bool) -> Result<()>;
 
     /// Takes back what `preload` lined up behind the current track, as when a change of repeat
-    /// altered what follows it. An engine that cannot is left as it is.
+    /// altered what follows it. It is not heard after this unless it is loaded or lined up again,
+    /// even when the engine had gone on to it. An engine that cannot is left as it is.
     fn unline(&self) {}
 
     /// Names the collection the next `load` or `load_paused_at` plays inside, given only while
