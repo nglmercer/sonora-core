@@ -306,12 +306,20 @@ pub struct Tagged {
     /// track and fingerprint, and its file is read again once it can be reached.
     #[serde(default)]
     pub musicbrainz_read: bool,
+    /// The same for the recording's ISRC, which came to the index later.
+    #[serde(default)]
+    pub isrc_read: bool,
     /// Older rows may have used an album artist for a folder-derived album.
     #[serde(default)]
     pub album_identity_read: bool,
 }
 
 impl Tagged {
+    /// Whether the row was stored before some of the tags the index holds now were read.
+    pub(super) fn outdated(&self) -> bool {
+        !self.musicbrainz_read || !self.isrc_read
+    }
+
     /// Restores album artist and genre data from older index rows.
     pub(super) fn restored(mut self) -> Self {
         if self.track.album_artist.is_empty()
@@ -348,6 +356,7 @@ struct FallbackProbe {
     label: Option<String>,
     compilation: bool,
     musicbrainz: MusicBrainzRelease,
+    isrc: Option<String>,
     cover_data: Option<(Vec<u8>, String)>,
 }
 
@@ -429,6 +438,7 @@ fn probe_symphonia_at(path: &Path, skip: u64) -> Option<FallbackProbe> {
     let mut label = None;
     let mut compilation = false;
     let mut musicbrainz = MusicBrainzRelease::default();
+    let mut isrc = None;
     let mut cover_data = None;
 
     let mut collect_metadata = |container: &MetadataContainer| {
@@ -481,6 +491,7 @@ fn probe_symphonia_at(path: &Path, skip: u64) -> Option<FallbackProbe> {
                 StandardTag::MusicBrainzReleaseGroupId(_) if musicbrainz.group.is_empty() => {
                     musicbrainz.group = text().unwrap_or_default();
                 }
+                StandardTag::IdentIsrc(_) if isrc.is_none() => isrc = text(),
                 StandardTag::RecordingDate(_) | StandardTag::ReleaseDate(_)
                     if release_date.is_none() =>
                 {
@@ -522,6 +533,7 @@ fn probe_symphonia_at(path: &Path, skip: u64) -> Option<FallbackProbe> {
         label,
         compilation,
         musicbrainz,
+        isrc,
         cover_data,
     })
 }
@@ -672,6 +684,11 @@ pub fn track_from_file(
         (None, Some(fb)) => fb.musicbrainz.clone(),
         (None, None) => MusicBrainzRelease::default(),
     };
+    let isrc = match (tag, &fallback) {
+        (Some(tag), _) => clean(tag.get_string(ItemKey::Isrc).map(Cow::Borrowed)),
+        (None, Some(fb)) => fb.isrc.clone(),
+        (None, None) => None,
+    };
     let (genres, moods, bpm, languages, label) = match (tag, fallback) {
         (Some(tag), _) => {
             let listed = |key| clean_multiple(tag.get_strings(key));
@@ -719,6 +736,7 @@ pub fn track_from_file(
             release_date,
             genres,
             meta: TrackMeta {
+                isrc,
                 moods,
                 bpm,
                 languages: languages.iter().map(|code| language_code(code)).collect(),
@@ -735,6 +753,7 @@ pub fn track_from_file(
         release,
         label,
         musicbrainz_read: true,
+        isrc_read: true,
         album_identity_read: true,
     })
 }

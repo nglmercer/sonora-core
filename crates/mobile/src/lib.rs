@@ -42,6 +42,7 @@ mod search;
 mod session;
 mod settings;
 mod shelved;
+mod spectrum;
 mod streams;
 mod systemplayer;
 mod webplayer;

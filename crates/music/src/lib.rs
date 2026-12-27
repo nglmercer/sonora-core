@@ -18,6 +18,7 @@ mod item_id;
 pub mod link;
 mod models;
 pub mod order;
+pub mod picture;
 pub mod potoken;
 pub mod progress;
 mod redact;
@@ -183,6 +184,16 @@ pub struct Stream {
     pub began: Cause,
     pub stopped: Cause,
     pub shuffle: bool,
+}
+
+impl Stream {
+    /// How long a track has to play to count as a listen, unless it ran to its end before that.
+    const LISTENED: Duration = Duration::from_secs(30);
+
+    /// Whether the stream is long enough to count as a listen where a provider lists plays.
+    pub fn counts(&self) -> bool {
+        self.played >= Self::LISTENED || self.stopped == Cause::Finished
+    }
 }
 
 #[async_trait]

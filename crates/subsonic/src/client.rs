@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
@@ -19,8 +18,9 @@ use music::smart::SmartPlaylistUpdate;
 use music::{
     Album, AlbumCatalogue, AlbumDetail, Artist, ArtistProfile, Codec, CoverSize, Genre,
     GenreDetail, GenreItem, GenreSection, HomeFeed, ItemId, MediaKind, MusicApi, Playlist,
-    PlaylistDetail, RadioSeed, RadioStation, Report, SUGGESTIONS, SavedArtist, SmartPlaylist,
-    SmartRules, StationDraft, Track, Transcode, UserProfile, distinct_covers, iso_8601_to_epoch,
+    PlaylistDetail, Plays, RadioSeed, RadioStation, Report, SUGGESTIONS, SavedArtist,
+    SmartPlaylist, SmartRules, StationDraft, Track, Transcode, UserProfile, distinct_covers,
+    iso_8601_to_epoch,
 };
 use opensubsonic::api::lists::AlbumListType;
 use opensubsonic::data::{AlbumId3, AlbumWithSongsId3, Child, Genre as SourceGenre};
@@ -42,7 +42,9 @@ const SIMILAR_ARTISTS: usize = 6;
 const SIMILAR_RELEASES: usize = 2;
 const HOME_SONGS: i32 = 25;
 const HOME_ALBUMS: i32 = 12;
-/// How many albums playing an artist reads at once.
+/// How many of the albums played last the history reads its songs from.
+const RECENT_ALBUMS: i32 = 30;
+/// How many albums playing an artist or reading the history asks for at once.
 const ALBUM_READS: usize = 4;
 const LIBRARY_PAGE: i32 = 500;
 /// One page of the library membership walk.
@@ -77,6 +79,11 @@ const SUBTITLE_READS: usize = 4;
 /// How long a list waits for its subtitles before it shows without them, since the http client
 /// has no timeout of its own.
 const SUBTITLE_DEADLINE: Duration = Duration::from_secs(5);
+/// Leave time for a failed native sign-in to settle before optional readers give up.
+const NAVIDROME_SIGN_IN_WAIT: Duration = Duration::from_secs(4);
+/// How long a failed native sign-in keeps every feature of the account from trying another. Navidrome
+/// takes five in twenty seconds by default. A reader that tries again after a longer pause gets one.
+const NAVIDROME_SIGN_IN_COOLDOWN: Duration = Duration::from_secs(10);
 /// Navidrome takes up to 10 MB by default, and shows a cover at most this large.
 const PLAYLIST_COVER: CoverLimits = CoverLimits {
     side: 1500,
@@ -96,6 +103,14 @@ const COVER_LARGE: i32 = 1200;
 
 /// The album ids of the chosen library and when they were read.
 type Membership = (Instant, Arc<HashSet<String>>);
+
+/// The native token and the earliest retry after a failed or cancelled sign-in.
+#[derive(Default)]
+struct NavidromeSignIn {
+    /// A fresh allocation also distinguishes renewals that return identical token bytes.
+    token: Option<Arc<str>>,
+    retry_after: Option<Instant>,
+}
 
 #[derive(Clone)]
 pub struct SubsonicClient {
@@ -127,10 +142,7 @@ pub struct SubsonicClient {
     /// The account's token for Navidrome's own API, signed in once and reused: the sign-in
     /// endpoint is rate-limited, so a run of playlist calls shares one token and signs in
     /// again only after the server refuses it.
-    token: Arc<tokio::sync::Mutex<Option<String>>>,
-    /// Set once Navidrome's own API refuses this account's sign-in, so subtitle lookups stop
-    /// rather than trying the rate-limited sign-in again on every list.
-    subtitles_failed: Arc<AtomicBool>,
+    sign_in: Arc<Mutex<NavidromeSignIn>>,
 }
 
 /// The request options that take a `musicFolderId`, so `SubsonicClient::scoped` can limit any
@@ -239,8 +251,7 @@ impl SubsonicClient {
             folders: libraries.iter().map(i64::to_string).collect(),
             scope: Arc::default(),
             navidrome: Arc::default(),
-            token: Arc::default(),
-            subtitles_failed: Arc::default(),
+            sign_in: Arc::default(),
         })
     }
 
@@ -492,14 +503,29 @@ impl SubsonicClient {
             .context("navidrome's sign-in answered no token")
     }
 
-    /// The account's token for Navidrome's own API, from the shared sign-in.
-    async fn navidrome_token(&self) -> Result<String> {
-        let mut cached = self.token.lock().await;
-        if let Some(token) = &*cached {
+    /// Gets the account's token, renewing it only if it is the one the request rejected.
+    async fn navidrome_token(&self, rejected: Option<&Arc<str>>) -> Result<Arc<str>> {
+        let mut sign_in = self.sign_in.lock().await;
+        if let Some(token) = sign_in
+            .token
+            .as_ref()
+            .filter(|token| rejected.is_none_or(|rejected| !Arc::ptr_eq(token, rejected)))
+        {
             return Ok(token.clone());
         }
-        let token = self.navidrome_login().await?;
-        *cached = Some(token.clone());
+        let now = Instant::now();
+        if sign_in.retry_after.is_some_and(|deadline| now < deadline) {
+            bail!("navidrome sign-in is waiting to retry");
+        }
+        sign_in.token = None;
+        // Reserve the cooldown before awaiting, since a caller can cancel the sign-in.
+        sign_in.retry_after = Some(now + NAVIDROME_SIGN_IN_COOLDOWN);
+        let token: Arc<str> = tokio::time::timeout(NAVIDROME_SIGN_IN_WAIT, self.navidrome_login())
+            .await
+            .context("navidrome sign-in took too long")??
+            .into();
+        sign_in.token = Some(token.clone());
+        sign_in.retry_after = None;
         Ok(token)
     }
 
@@ -519,7 +545,7 @@ impl SubsonicClient {
                     .header("X-ND-Authorization", format!("Bearer {token}")),
             )
         };
-        let token = self.navidrome_token().await?;
+        let token = self.navidrome_token(None).await?;
         let response = build(&token)
             .send()
             .await
@@ -527,17 +553,24 @@ impl SubsonicClient {
         if response.status() != reqwest::StatusCode::UNAUTHORIZED {
             return Ok(response);
         }
-        let fresh = {
-            let mut cached = self.token.lock().await;
-            if let Some(current) = cached.as_ref().filter(|current| *current != &token) {
-                current.clone()
-            } else {
-                let fresh = self.navidrome_login().await?;
-                *cached = Some(fresh.clone());
-                fresh
+        let fresh = self.navidrome_token(Some(&token)).await?;
+        let retry = build(&fresh)
+            .send()
+            .await
+            .context("cannot reach navidrome")?;
+        if retry.status() == reqwest::StatusCode::UNAUTHORIZED {
+            let mut sign_in = self.sign_in.lock().await;
+            if sign_in
+                .token
+                .as_ref()
+                .is_some_and(|token| Arc::ptr_eq(token, &fresh))
+            {
+                // A token the API still rejects must not start another round of sign-ins.
+                sign_in.token = None;
+                sign_in.retry_after = Some(Instant::now() + NAVIDROME_SIGN_IN_COOLDOWN);
             }
-        };
-        build(&fresh).send().await.context("cannot reach navidrome")
+        }
+        Ok(retry)
     }
 
     /// Sends a request to Navidrome's own API with an optional json body. A reused token can
@@ -558,8 +591,7 @@ impl SubsonicClient {
     /// Marks the subtitle Navidrome joined onto the end of each track's name, so a list can draw
     /// it fainter. The Subsonic API names only the joined title, so the bare titles come from
     /// Navidrome's own API. A name that ends without a closing bracket cannot carry one and is
-    /// never asked about. A failure leaves the tracks as they are, and a refused sign-in stops
-    /// later lookups.
+    /// never asked about. A failure leaves the tracks as they are.
     async fn mark_subtitles(&self, tracks: &mut [Track]) {
         let ids: Vec<String> = tracks
             .iter()
@@ -567,7 +599,7 @@ impl SubsonicClient {
             .filter_map(Track::provider_id)
             .map(str::to_owned)
             .collect();
-        if ids.is_empty() || self.subtitles_failed.load(Ordering::Relaxed) {
+        if ids.is_empty() {
             return;
         }
         let Ok(bare) = tokio::time::timeout(SUBTITLE_DEADLINE, self.subtitled_titles(ids)).await
@@ -597,9 +629,8 @@ impl SubsonicClient {
         }
         // one sign-in up front, so a refused account costs one attempt at the rate-limited
         // endpoint rather than one per batch
-        if let Err(error) = self.navidrome_token().await {
-            log::info!("subsonic: cannot sign in to read navidrome subtitles: {error:#}");
-            self.subtitles_failed.store(true, Ordering::Relaxed);
+        if let Err(error) = self.navidrome_token(None).await {
+            log::debug!("subsonic: cannot sign in to read navidrome subtitles: {error:#}");
             return HashMap::new();
         }
         let reads: Vec<Result<Vec<(String, String)>>> =
@@ -898,8 +929,9 @@ impl SubsonicClient {
         }
     }
 
-    /// An artist's picture: the image url the server names, or its cover art at `size`, the
-    /// list size for a card and `COVER_LARGE` only for the artist page's own header.
+    /// An artist's picture: the address the server names, or its cover art at `size`, the list size
+    /// for a card and `COVER_LARGE` only for the artist page's own header. An address elsewhere is
+    /// used only without cover art, since a server can name itself by one this app may not reach.
     fn artist_cover(
         &self,
         art: Option<&str>,
@@ -907,10 +939,20 @@ impl SubsonicClient {
         fallback: &str,
         size: i32,
     ) -> Option<String> {
-        if let Some(url) = image.filter(|url| !url.is_empty()) {
-            return Some(url.to_owned());
+        let art = art.filter(|id| !id.is_empty());
+        let here = |url: &str| {
+            url.strip_prefix(&self.server)
+                .is_some_and(|rest| rest.starts_with('/'))
+        };
+        match image.filter(|url| music::stations::on_web(url)) {
+            Some(url) if art.is_none() || here(url) => {
+                if !here(url) {
+                    music::picture::distrust(url);
+                }
+                Some(url.to_owned())
+            }
+            _ => self.cover_url(art.unwrap_or(fallback), size),
         }
-        self.cover_url(art.filter(|id| !id.is_empty()).unwrap_or(fallback), size)
     }
 
     /// Up to `SUGGESTIONS` of the artist's own albums in the chosen library, without the album
@@ -1300,6 +1342,55 @@ impl MusicApi for SubsonicClient {
             .await
             .map_err(bare)
             .with_context(|| format!("cannot record a play of {track_id}"))
+    }
+
+    async fn recently_played(&self) -> Result<Vec<Track>> {
+        Ok(self.recently_played_page(None).await?.tracks)
+    }
+
+    /// Subsonic lists albums by when they were last played but not songs, so the songs are read
+    /// from those albums. OpenSubsonic servers say when each song was last played, which makes
+    /// one play per song. Any other server names no times and leaves the list empty.
+    async fn recently_played_page(&self, from: Option<&str>) -> Result<Plays> {
+        if from.is_some() {
+            return Ok(Plays::default());
+        }
+        let options = AlbumListOptions::new().size(RECENT_ALBUMS);
+        let albums = self
+            .client
+            .get_album_list2(AlbumListType::Recent, &self.scoped(options))
+            .await
+            .map_err(bare)
+            .context("cannot load the recently played albums")?;
+        let mut songs: Vec<(i64, Child)> = stream::iter(albums)
+            .map(|album| async move { self.client.get_album(&album.id).await })
+            .buffer_unordered(ALBUM_READS)
+            .filter_map(|album| async {
+                album
+                    .map_err(|error| {
+                        log::warn!(
+                            "subsonic: cannot read a recently played album: {}",
+                            bare(error)
+                        );
+                    })
+                    .ok()
+            })
+            .flat_map(|album| stream::iter(album.song))
+            .filter_map(|song| async { Some((iso_8601_to_epoch(song.played.as_deref())?, song)) })
+            .collect()
+            .await;
+        songs.sort_by_key(|(played, _)| std::cmp::Reverse(*played));
+        Ok(Plays {
+            tracks: songs
+                .into_iter()
+                .map(|(played, song)| Track {
+                    added_at: Some(played),
+                    ..self.song(song)
+                })
+                .collect(),
+            next: None,
+            dated: true,
+        })
     }
 
     async fn playlists(&self) -> Result<Vec<Playlist>> {
@@ -2449,6 +2540,33 @@ mod tests {
 
     const COVERS: &str = "https://navidrome.example/rest/getCoverArt?u=de%40ep.me&t=token&s=salt&v=1.16.1&c=sonora&f=json";
 
+    /// Navidrome names its pictures by its share address, which may differ from the one signed in to.
+    #[test]
+    fn an_artist_picture_elsewhere_gives_way_to_the_servers_own_art() {
+        let signature = Signature::default();
+        let client = SubsonicClient::new(
+            "http://nas.lan:4533/".into(),
+            "ada".into(),
+            "secret".into(),
+            &signature,
+            Vec::new(),
+        )
+        .unwrap();
+        let picture = |art, image| client.artist_cover(art, Some(image), "1", 300).unwrap();
+        let own = "http://nas.lan:4533/share/img/token";
+        assert_eq!(picture(Some("ar-1"), own), own);
+        let art = client.cover_url("ar-1", 300).unwrap();
+        for elsewhere in ["http://nas.lan:45330/img", "https://share.example/img"] {
+            assert_eq!(picture(Some("ar-1"), elsewhere), art);
+            assert_eq!(picture(None, elsewhere), elsewhere);
+        }
+        let fallback = client.cover_url("1", 300).unwrap();
+        assert_eq!(
+            picture(None, r"file://\203.0.113.7\share\cover.png"),
+            fallback
+        );
+    }
+
     #[test]
     fn cover_at_drops_the_size_for_the_original() {
         let large = format!("{COVERS}&id=al-1&size={COVER_LARGE}");
@@ -2672,6 +2790,15 @@ mod tests {
                 )
             }
             "getStarred2" => r#""starred2": {"song": [], "album": [], "artist": []}"#.to_owned(),
+            "getAlbumList2" if target.contains("type=recent") => {
+                r#""albumList2": {"album": [{"id": "al-in", "name": "Morning View"}, {"id": "al-out", "name": "Science"}]}"#.to_owned()
+            }
+            "getAlbum" if target.contains("id=al-in") => {
+                r#""album": {"id": "al-in", "name": "Morning View", "song": [{"id": "s-old", "isDir": false, "title": "Mexico", "played": "2026-12-01T10:00:00Z"}, {"id": "s-never", "isDir": false, "title": "Warning"}]}"#.to_owned()
+            }
+            "getAlbum" if target.contains("id=al-out") => {
+                r#""album": {"id": "al-out", "name": "Science", "song": [{"id": "s-new", "isDir": false, "title": "Vitamin", "played": "2026-12-02T10:00:00.5Z"}]}"#.to_owned()
+            }
             "getAlbumList2" => r#""albumList2": {"album": []}"#.to_owned(),
             "getArtists" => r#""artists": {"index": []}"#.to_owned(),
             "search3" => r#""searchResult3": {"song": [], "album": [], "artist": []}"#.to_owned(),
@@ -2736,6 +2863,19 @@ mod tests {
         assert!(logo.contains("/rest/getCoverArt") && logo.contains("id=ra-ra-1_6740a1f0"));
         assert_eq!(stations[0].cover, None);
         assert_eq!(stations[1].server_cover, None);
+    }
+
+    #[tokio::test]
+    async fn the_history_lists_played_songs_newest_first() {
+        let stub = Stub::start().await;
+        let plays = stub.client(None).recently_played_page(None).await.unwrap();
+        let heard: Vec<_> = plays
+            .tracks
+            .iter()
+            .map(|track| (track.provider_id().unwrap(), track.added_at.unwrap()))
+            .collect();
+        assert_eq!(heard, [("s-new", 1_796_205_600), ("s-old", 1_796_119_200)]);
+        assert!(plays.dated);
     }
 
     /// Every browsing, searching, starring, genre and home call the scope belongs on sends it.
@@ -3174,12 +3314,21 @@ mod smart_tests {
         if authorization != "Bearer the-token" {
             return (401, json!({"error": "unauthorized"}));
         }
+        if path.starts_with("/api/song?") {
+            return (
+                200,
+                json!([{"id": "song-1", "title": "Song", "tags": {"subtitle": ["Live"]}}]),
+            );
+        }
         let playlists = store.lock().expect("the store");
         if method == "POST" && path == "/api/playlist" {
             let asked: Value = serde_json::from_str(body).unwrap_or_default();
             return (200, json!({"id": "pl-new", "name": asked["name"]}));
         }
         if let Some(id) = path.strip_prefix("/api/playlist/") {
+            if id == "refused" {
+                return (401, json!({"error": "unauthorized"}));
+            }
             let found = playlists
                 .iter()
                 .find(|playlist| playlist["id"] == id)
@@ -3289,7 +3438,7 @@ mod smart_tests {
     async fn concurrent_expired_requests_share_one_refresh() {
         let server = Server::start(vec![smart_playlist_json()]);
         let client = server.client();
-        *client.token.lock().await = Some("expired-token".into());
+        client.sign_in.lock().await.token = Some("expired-token".into());
         let mut tasks = tokio::task::JoinSet::new();
         for _ in 0..8 {
             let client = client.clone();
@@ -3311,7 +3460,8 @@ mod smart_tests {
         let server = Server::start(vec![smart_playlist_json()]);
         let mut client = server.client();
         client.password = "incorrect".into();
-        *client.token.lock().await = Some("expired-token".into());
+        client.sign_in.lock().await.token = Some("expired-token".into());
+        assert!(client.smart_playlist("pl-1").await.is_err());
         assert!(client.smart_playlist("pl-1").await.is_err());
         let logins = server
             .requests()
@@ -3319,6 +3469,93 @@ mod smart_tests {
             .filter(|(_, path, _)| path == "/auth/login")
             .count();
         assert_eq!(logins, 1, "failed authentication must not loop");
+    }
+
+    #[tokio::test]
+    async fn a_fresh_token_that_is_still_refused_starts_the_shared_cooldown() {
+        let server = Server::start(Vec::new());
+        let client = server.client();
+        assert!(client.smart_playlist("refused").await.is_err());
+        assert!(client.smart_playlist("refused").await.is_err());
+        let requests = server.requests();
+        assert_eq!(
+            requests
+                .iter()
+                .map(|(_, path, _)| path.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "/auth/login",
+                "/api/playlist/refused",
+                "/auth/login",
+                "/api/playlist/refused"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_refusals_share_a_refresh_even_if_the_token_bytes_match() {
+        let server = Server::start(Vec::new());
+        let client = server.client();
+        client.sign_in.lock().await.token = Some("the-token".into());
+        let reads = (0..12).map(|_| client.smart_playlist("refused"));
+        assert!(
+            futures::future::join_all(reads)
+                .await
+                .iter()
+                .all(Result::is_err)
+        );
+        assert_eq!(
+            server
+                .requests()
+                .iter()
+                .filter(|(_, path, _)| path == "/auth/login")
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_denied_sign_in_is_shared_by_rules_and_subtitles_until_it_can_be_retried() {
+        let server = Server::start(vec![smart_playlist_json()]);
+        let client = server.client();
+        assert!(client.takes_smart_playlists().await);
+        // Use the fixture's rejected credential to make the first native sign-in fail.
+        let mut rejected = client.clone();
+        rejected.password = "incorrect".into();
+        let reads = (0..12).map(|_| rejected.smart_playlist("pl-1"));
+        assert!(
+            futures::future::join_all(reads)
+                .await
+                .iter()
+                .all(Result::is_err)
+        );
+        assert!(client.smart_playlist("pl-1").await.is_err());
+        assert!(
+            client
+                .subtitled_titles(vec!["song-1".into()])
+                .await
+                .is_empty()
+        );
+        let login_count = || {
+            server
+                .requests()
+                .iter()
+                .filter(|(_, path, _)| path == "/auth/login")
+                .count()
+        };
+        assert_eq!(login_count(), 1);
+        assert!(
+            !server
+                .requests()
+                .iter()
+                .any(|(_, path, _)| path.starts_with("/api/"))
+        );
+
+        client.sign_in.lock().await.retry_after = Some(Instant::now());
+        let titles = client.subtitled_titles(vec!["song-1".into()]).await;
+        assert_eq!(titles.get("song-1").map(String::as_str), Some("Song"));
+        assert!(client.smart_playlist("pl-1").await.is_ok());
+        assert_eq!(login_count(), 2);
     }
 
     #[tokio::test]

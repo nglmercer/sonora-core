@@ -20,7 +20,11 @@ pub struct Track {
     pub provider: String,
     /// Empty for a row the provider lists but cannot name, which is never playable.
     pub id: String,
+    /// The full title, `subtitle` included.
     pub name: String,
+    /// The end of `name` that a list of songs draws fainter, such as a version in brackets. Empty
+    /// when the service does not keep one apart from the title.
+    pub subtitle: String,
     pub artists: String,
     pub artist_refs: Vec<ArtistRef>,
     pub album: String,
@@ -318,6 +322,7 @@ impl Copier<'_> {
                 .map(TrackId::to_string)
                 .unwrap_or_default(),
             name: track.name.clone(),
+            subtitle: track.title_parts().1.to_owned(),
             artists: track.artists.to_string(),
             artist_refs: track.artist_refs.iter().map(artist_ref).collect(),
             album: track.album.to_string(),
@@ -488,6 +493,7 @@ fn played(title: &str) -> bool {
 fn heading(title: &str) -> String {
     let words = match title {
         "home-quick-picks" => "Quick picks",
+        "home-stations" => "Stations",
         "home-recently-added" => "Recently added",
         "home-newest-releases" => "Newest releases",
         "home-recently-played" => "Recently played",
