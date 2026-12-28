@@ -1218,7 +1218,7 @@ pub struct ProviderSession {
     pub features: Features,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum SignIn {
     Default,
     Anonymous,
@@ -1231,8 +1231,22 @@ pub enum SignIn {
         server: String,
         username: String,
         password: String,
+        /// A Subsonic API key instead of a password. An empty key keeps an existing key.
+        api_key: Option<String>,
         name: Option<String>,
     },
+}
+
+impl std::fmt::Debug for SignIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Default => f.write_str("Default"),
+            Self::Anonymous => f.write_str("Anonymous"),
+            Self::Secret => f.write_str("Secret"),
+            Self::Path(paths) => f.debug_tuple("Path").field(paths).finish(),
+            Self::Credentials { .. } => f.debug_struct("Credentials").finish_non_exhaustive(),
+        }
+    }
 }
 
 /// What a stored sign-in to a server of the user's own was made with, for the form that edits
@@ -1241,6 +1255,7 @@ pub enum SignIn {
 pub struct Connection {
     pub server: String,
     pub username: String,
+    pub uses_api_key: bool,
     pub name: Option<String>,
 }
 

@@ -168,6 +168,8 @@ pub struct SubsonicClient {
     pub(crate) username: String,
     /// The password Navidrome's own API signs in with, which a playlist picture goes through.
     password: String,
+    /// The account slot when authenticating with an API key.
+    api_key_account: Option<String>,
     /// The fixed signature as a query, which every hand-built Subsonic url starts with.
     pub(crate) signed: String,
     /// The server address with no trailing slash.
@@ -289,21 +291,67 @@ impl SubsonicClient {
         signature: &Signature,
         libraries: Vec<i64>,
     ) -> Result<Self> {
-        let server = server.trim_end_matches('/').to_owned();
-        let client = Client::new(&server, Auth::token(&username, password.clone()))
-            .context("cannot parse the subsonic server address")?
-            .with_client_name(CLIENT_NAME);
         let signed = format!(
             "u={}&t={}&s={}&v={API_VERSION}&c={CLIENT_NAME}&f=json",
             escape::component(&username),
             escape::component(&signature.token),
             escape::component(&signature.salt),
         );
+        let auth = Auth::token(&username, password.clone());
+        Self::with_auth(server, (username, password), auth, signed, libraries, None)
+    }
+
+    /// Uses the same API key on library requests and on authenticated media URLs.
+    pub(crate) fn with_api_key(
+        server: String,
+        username: String,
+        key: &str,
+        libraries: Vec<i64>,
+        slug: &str,
+    ) -> Result<Self> {
+        let url = reqwest::Url::parse(&server)
+            .map_err(|_| anyhow!("cannot parse the subsonic server address"))?;
+        anyhow::ensure!(
+            matches!(url.scheme(), "http" | "https")
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none(),
+            "the subsonic api key needs a plain http or https server address"
+        );
+        let auth = Auth::api_key(key);
+        let signed = format!(
+            "apiKey={}&v={API_VERSION}&c={CLIENT_NAME}&f=json",
+            escape::component(key)
+        );
+        Self::with_auth(
+            server,
+            (username, String::new()),
+            auth,
+            signed,
+            libraries,
+            Some(slug.to_owned()),
+        )
+    }
+
+    fn with_auth(
+        server: String,
+        (username, password): (String, String),
+        auth: Auth,
+        signed: String,
+        libraries: Vec<i64>,
+        api_key_account: Option<String>,
+    ) -> Result<Self> {
+        let server = server.trim_end_matches('/').to_owned();
+        let client = Client::new(&server, auth)
+            .context("cannot parse the subsonic server address")?
+            .with_client_name(CLIENT_NAME);
         let covers = format!("{server}/rest/getCoverArt?{signed}");
         Ok(Self {
             client,
             username,
             password,
+            api_key_account,
             signed,
             server,
             http: unreferred(),
@@ -452,17 +500,21 @@ impl SubsonicClient {
     /// Whether the server is a Navidrome that takes playlist pictures. Only its own API does,
     /// and only from 0.61 on. A server that cannot be asked counts as not taking them.
     pub async fn takes_playlist_covers(&self) -> bool {
-        self.navidrome_release()
-            .await
-            .is_some_and(|version| version >= NAVIDROME_COVERS)
+        self.api_key_account.is_none()
+            && self
+                .navidrome_release()
+                .await
+                .is_some_and(|version| version >= NAVIDROME_COVERS)
     }
 
     /// Whether the server is a Navidrome that creates and edits smart playlists through its
     /// own API. Only its own API does: the Subsonic playlist calls carry no rules.
     pub async fn takes_smart_playlists(&self) -> bool {
-        self.navidrome_release()
-            .await
-            .is_some_and(|version| version >= NAVIDROME_SMART)
+        self.api_key_account.is_none()
+            && self
+                .navidrome_release()
+                .await
+                .is_some_and(|version| version >= NAVIDROME_SMART)
     }
 
     /// Whether the server is a Navidrome that makes share links and lets this account make
@@ -470,10 +522,11 @@ impl SubsonicClient {
     /// servers are left out because some of them read every shared id as a song's, so an
     /// album's id could share an unrelated song.
     pub async fn takes_shares(&self) -> bool {
-        if !self
-            .navidrome_release()
-            .await
-            .is_some_and(|version| version >= NAVIDROME_SHARES)
+        if self.api_key_account.is_some()
+            || !self
+                .navidrome_release()
+                .await
+                .is_some_and(|version| version >= NAVIDROME_SHARES)
         {
             return false;
         }
@@ -574,6 +627,10 @@ impl SubsonicClient {
         &self,
         rejected: Option<&Arc<NavidromeToken>>,
     ) -> Result<Arc<NavidromeToken>> {
+        anyhow::ensure!(
+            self.api_key_account.is_none(),
+            "navidrome's native api requires a password"
+        );
         let mut sign_in = self.sign_in.lock().await;
         if let Some(token) = sign_in
             .token
@@ -1287,6 +1344,15 @@ impl MusicApi for SubsonicClient {
             .await
             .map_err(bare)
             .context("cannot reach the subsonic server")?;
+        if let Some(slug) = &self.api_key_account
+            && self.username.is_empty()
+        {
+            return Ok(UserProfile {
+                id: slug.clone(),
+                display_name: server_host(&self.server),
+                ..UserProfile::default()
+            });
+        }
         Ok(wire::profile(self.username.clone()))
     }
 
@@ -2579,7 +2645,8 @@ impl SubsonicClient {
     /// The account and server this client plays from. A track id only means something on its
     /// own server, so this tells apart two servers' tracks that share one.
     pub fn identity(&self) -> String {
-        format!("{}@{}", self.username, self.server)
+        let account = self.api_key_account.as_deref().unwrap_or(&self.username);
+        format!("{account}@{}", self.server)
     }
 
     /// Opens the audio of a track through `http`, converted as `transcode` asks, and answers
@@ -2787,6 +2854,13 @@ fn release(version: &str) -> Option<(u32, u32)> {
     let major = parts.next()?.parse().ok()?;
     let minor = parts.next()?.parse().ok()?;
     Some((major, minor))
+}
+
+pub(crate) fn server_host(server: &str) -> String {
+    reqwest::Url::parse(server)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .unwrap_or_else(|| crate::NAME.to_owned())
 }
 
 /// Drops the request url from a transport error. Every Subsonic url carries the user name and a
@@ -3669,6 +3743,86 @@ mod smart_tests {
         }
     }
 
+    #[tokio::test]
+    async fn an_api_key_sign_in_restores_and_authenticates_media() {
+        use music::{MusicProvider, SignIn};
+
+        const KEY: &str = "fixture+& /=?";
+        struct Forget(&'static str);
+        impl Drop for Forget {
+            fn drop(&mut self) {
+                crate::auth::forget(self.0);
+                std::fs::remove_dir(music::credentials::dir(self.0)).ok();
+            }
+        }
+        super::tests::crypto();
+        let server = Server::start(Vec::new());
+        let slot: &'static str =
+            Box::leak(format!("test-subsonic-api-key-{}", std::process::id()).into_boxed_str());
+        let _forget = Forget(slot);
+        let provider = crate::SubsonicProvider::slot(slot);
+        let sign_in = |address: String, key: &str| {
+            let method = SignIn::Credentials {
+                server: address,
+                username: String::new(),
+                password: String::new(),
+                api_key: Some(key.to_owned()),
+                name: None,
+            };
+            provider.sign_in(
+                method,
+                Arc::new(|_| {}),
+                tokio::sync::mpsc::unbounded_channel().1,
+            )
+        };
+        let session = sign_in(server.url.clone(), KEY).await.unwrap();
+        assert!(session.profile.page.is_none());
+        assert!(!session.profile.id.contains(KEY));
+        assert!(provider.connection().unwrap().uses_api_key);
+
+        let stored = crate::auth::load(slot).unwrap();
+        assert_eq!(stored.api_key.as_deref(), Some(KEY));
+        assert!(stored.password.is_empty() && stored.signature.is_none());
+        provider.restore().await.unwrap().unwrap();
+        sign_in(server.url.clone(), "").await.unwrap();
+        assert!(sign_in(format!("{}/other", server.url), "").await.is_err());
+
+        let client = stored.client(slot, Vec::new()).unwrap();
+        assert!(!client.takes_smart_playlists().await);
+        assert!(!client.takes_playlist_covers().await);
+        assert!(client.navidrome_account().await.is_err());
+        client
+            .open_stream(&client.http, "track", Transcode::default())
+            .await
+            .unwrap();
+        let cover = client.cover_url("cover", COVER_LARGE).unwrap();
+        client
+            .http
+            .get(cover)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+
+        let paths: Vec<_> = server
+            .requests()
+            .into_iter()
+            .map(|(_, path, _)| path)
+            .collect();
+        assert_eq!(paths.len(), 5);
+        for path in paths {
+            let url = reqwest::Url::parse(&format!("{}{path}", server.url)).unwrap();
+            let query: std::collections::HashMap<_, _> = url.query_pairs().collect();
+            assert_eq!(query["apiKey"], KEY);
+            assert!(
+                ["u", "p", "t", "s"]
+                    .iter()
+                    .all(|parameter| !query.contains_key(*parameter))
+            );
+        }
+    }
+
     fn route(
         method: &str,
         path: &str,
@@ -3695,6 +3849,9 @@ mod smart_tests {
                     "serverVersion": "0.64.2"
                 }}),
             );
+        }
+        if path.starts_with("/rest/stream") || path.starts_with("/rest/getCoverArt") {
+            return (200, json!({}));
         }
         if authorization != "Bearer the-token" {
             return (401, json!({"error": "unauthorized"}));

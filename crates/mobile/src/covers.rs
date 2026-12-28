@@ -18,7 +18,7 @@ const PATIENCE: Duration = Duration::from_secs(60);
 
 /// The query parameters that sign a cover's address, by the text that tells such an address.
 const SIGNED: [(&str, &[&str]); 2] = [
-    ("/rest/getCoverArt?", &["u", "t", "s"]),
+    ("/rest/getCoverArt?", &["u", "t", "s", "apiKey"]),
     ("X-Plex-Token=", &["X-Plex-Token"]),
 ];
 
@@ -203,6 +203,11 @@ mod tests {
         let covers = Covers::in_memory();
         for (slug, cover, secrets) in [
             ("subsonic", SUBSONIC, vec!["ada", "tok", "salt"]),
+            (
+                "subsonic-key",
+                "https://a.example/rest/getCoverArt?apiKey=test%2Bsecret&id=al-1",
+                vec!["test%2Bsecret"],
+            ),
             ("plex", PLEX, vec!["secret"]),
         ] {
             let bare = covers.bare(slug, cover);

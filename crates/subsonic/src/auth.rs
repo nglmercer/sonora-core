@@ -5,11 +5,14 @@ use music::{Library, credentials};
 use opensubsonic::Auth;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Credentials {
     pub server: String,
     pub username: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub password: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
     /// What the user calls this connection, shown in place of the username.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -28,6 +31,34 @@ pub struct Credentials {
 }
 
 impl Credentials {
+    /// Builds the API and media client with the stored authentication and chosen libraries.
+    pub(crate) fn client(&self, slug: &str, libraries: Vec<i64>) -> Result<crate::SubsonicClient> {
+        if let Some(key) = &self.api_key {
+            return crate::SubsonicClient::with_api_key(
+                self.server.clone(),
+                self.username.clone(),
+                key,
+                libraries,
+                slug,
+            );
+        }
+        let signature = self
+            .signature
+            .clone()
+            .unwrap_or_else(|| sign(&self.username, &self.password));
+        crate::SubsonicClient::new(
+            self.server.clone(),
+            self.username.clone(),
+            self.password.clone(),
+            &signature,
+            libraries,
+        )
+    }
+
+    pub(crate) fn library_ids(&self) -> Vec<i64> {
+        self.libraries.iter().map(|library| library.id).collect()
+    }
+
     /// Moves a library kept the old way into `libraries`, so the next write keeps it.
     fn settled(mut self) -> Self {
         if let Some(library) = self.library.take()
@@ -86,7 +117,11 @@ pub fn load(slug: &str) -> Option<Credentials> {
         .settled();
     credentials.server = normalize_server(&credentials.server).ok()?;
     music::picture::trust(&credentials.server);
-    match credentials.username.is_empty() {
+    let valid = match credentials.api_key.as_deref() {
+        Some(key) => !key.is_empty(),
+        None => !credentials.username.is_empty(),
+    };
+    match !valid {
         true => None,
         false => Some(credentials),
     }
@@ -145,6 +180,7 @@ mod tests {
             server: "https://music.example.com".to_owned(),
             username: "ada".to_owned(),
             password: "secret".to_owned(),
+            api_key: None,
             name: None,
             signature: Some(Signature {
                 token: "abc".to_owned(),

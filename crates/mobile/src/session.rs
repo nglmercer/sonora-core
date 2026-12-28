@@ -479,6 +479,7 @@ impl Accounts {
                              server,
                              username,
                              name,
+                             ..
                          }| {
                             ServerConnection {
                                 server,
@@ -809,6 +810,7 @@ impl Accounts {
                 server,
                 username,
                 password,
+                api_key: None,
                 name,
             },
         };

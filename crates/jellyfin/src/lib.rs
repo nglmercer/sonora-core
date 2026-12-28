@@ -200,6 +200,7 @@ impl MusicProvider for JellyfinProvider {
             server: String::new(),
             username: String::new(),
             password: String::new(),
+            api_key: None,
             name: None,
         }]
     }
@@ -216,6 +217,7 @@ impl MusicProvider for JellyfinProvider {
         auth::load(self.slug).map(|credentials| Connection {
             server: credentials.server,
             username: credentials.username,
+            uses_api_key: false,
             name: credentials.name,
         })
     }
@@ -264,6 +266,7 @@ impl MusicProvider for JellyfinProvider {
             server,
             username,
             password,
+            api_key: None,
             name,
         } = method
         else {

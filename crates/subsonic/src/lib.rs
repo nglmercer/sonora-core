@@ -57,42 +57,70 @@ impl SubsonicProvider {
         Self { slug }
     }
 
-    /// Signs in to `server` and keeps the sign-in under `slug`. An empty password reuses the one
-    /// kept for `slug`, which is how an edit changes the address or the name alone. While the
-    /// server and username stay the same the kept libraries and cover signature stay too, so
-    /// covers keep their urls.
+    /// Signs in and keeps the authentication under `slug`. A blank secret keeps the stored
+    /// one in the same mode. A stored API key is only reused at the same server address.
     async fn connect(
         slug: &'static str,
         server: String,
         username: String,
-        password: String,
+        mut password: String,
+        api_key: Option<String>,
         name: Option<String>,
     ) -> Result<ProviderSession> {
         let server = auth::normalize_server(&server)?;
         let kept = auth::load(slug);
-        let password = match (password.is_empty(), &kept) {
-            (true, Some(kept)) => kept.password.clone(),
-            (true, None) => anyhow::bail!("the subsonic password is empty"),
-            (false, _) => password,
+        let api_key = match api_key {
+            Some(key) if key.trim().is_empty() => Some(
+                kept.as_ref()
+                    .filter(|kept| kept.server == server)
+                    .and_then(|kept| kept.api_key.clone())
+                    .context("the subsonic api key is empty")?,
+            ),
+            Some(key) => Some(key.trim().to_owned()),
+            None => None,
         };
+        if api_key.is_some() {
+            password.clear();
+        } else {
+            anyhow::ensure!(
+                !username.trim().is_empty(),
+                "the subsonic username is empty"
+            );
+            if password.is_empty() {
+                password = kept
+                    .as_ref()
+                    .filter(|kept| kept.api_key.is_none())
+                    .map(|kept| kept.password.clone())
+                    .filter(|password| !password.is_empty())
+                    .context("the subsonic password is empty")?;
+            }
+        }
         let same = kept.filter(|kept| {
-            kept.server == server && kept.username == username && kept.password == password
+            kept.server == server
+                && kept.username == username
+                && kept.password == password
+                && kept.api_key == api_key
         });
-        let signature = same
-            .as_ref()
-            .and_then(|kept| kept.signature.clone())
-            .unwrap_or_else(|| auth::sign(&username, &password));
+        let signature = api_key.is_none().then(|| {
+            same.as_ref()
+                .and_then(|kept| kept.signature.clone())
+                .unwrap_or_else(|| auth::sign(&username, &password))
+        });
         let libraries = same.map_or_else(Vec::new, |kept| kept.libraries);
         let name = name
             .map(|name| name.trim().to_owned())
             .filter(|name| !name.is_empty());
-        let client = SubsonicClient::new(
-            server.clone(),
-            username.clone(),
-            password.clone(),
-            &signature,
-            libraries.iter().map(|library| library.id).collect(),
-        )?;
+        let credentials = auth::Credentials {
+            server,
+            username,
+            password,
+            api_key,
+            name,
+            signature,
+            library: None,
+            libraries,
+        };
+        let client = credentials.client(slug, credentials.library_ids())?;
         let profile = client
             .profile()
             .await
@@ -100,18 +128,7 @@ impl SubsonicProvider {
         let covers = client.takes_playlist_covers().await;
         let smart = client.takes_smart_playlists().await;
         let shares = client.takes_shares().await;
-        auth::store(
-            slug,
-            &auth::Credentials {
-                server,
-                username,
-                password,
-                name,
-                signature: Some(signature),
-                library: None,
-                libraries,
-            },
-        )?;
+        auth::store(slug, &credentials)?;
         let api = Arc::new(client.clone());
         Ok(ProviderSession {
             profile,
@@ -127,24 +144,13 @@ impl SubsonicProvider {
         let Some(mut remembered) = auth::load(slug) else {
             return Ok(None);
         };
-        if remembered.signature.is_none() {
+        if remembered.api_key.is_none() && remembered.signature.is_none() {
             remembered.signature = Some(auth::sign(&remembered.username, &remembered.password));
             if let Err(error) = auth::store(slug, &remembered) {
                 log::warn!("subsonic: cannot keep the cover signature: {error:#}");
             }
         }
-        let signature = remembered.signature.clone().unwrap_or_default();
-        let client = SubsonicClient::new(
-            remembered.server.clone(),
-            remembered.username.clone(),
-            remembered.password.clone(),
-            &signature,
-            remembered
-                .libraries
-                .iter()
-                .map(|library| library.id)
-                .collect(),
-        )?;
+        let client = remembered.client(slug, remembered.library_ids())?;
         match client.profile().await {
             Ok(profile) => {
                 let covers = client.takes_playlist_covers().await;
@@ -203,17 +209,7 @@ fn selected_libraries(slug: &str) -> Vec<Library> {
 /// the server reads several of them at once.
 async fn libraries(slug: &str) -> Result<Libraries> {
     let remembered = auth::load(slug).context("no subsonic account is stored")?;
-    let signature = remembered
-        .signature
-        .clone()
-        .unwrap_or_else(|| auth::sign(&remembered.username, &remembered.password));
-    let client = SubsonicClient::new(
-        remembered.server,
-        remembered.username,
-        remembered.password,
-        &signature,
-        Vec::new(),
-    )?;
+    let client = remembered.client(slug, Vec::new())?;
     let (all, several) = tokio::join!(client.music_folders(), client.reads_several_folders());
     Ok(Libraries { all: all?, several })
 }
@@ -286,6 +282,7 @@ impl MusicProvider for SubsonicProvider {
             server: String::new(),
             username: String::new(),
             password: String::new(),
+            api_key: None,
             name: None,
         }]
     }
@@ -302,6 +299,7 @@ impl MusicProvider for SubsonicProvider {
         auth::load(self.slug).map(|credentials| Connection {
             server: credentials.server,
             username: credentials.username,
+            uses_api_key: credentials.api_key.is_some(),
             name: credentials.name,
         })
     }
@@ -309,7 +307,14 @@ impl MusicProvider for SubsonicProvider {
     /// The name the user gave the connection, or else the username, since a Subsonic server has
     /// no name of its own to show.
     fn account_name(&self) -> Option<String> {
-        auth::load(self.slug).map(|credentials| credentials.name.unwrap_or(credentials.username))
+        auth::load(self.slug).map(|credentials| {
+            credentials
+                .name
+                .unwrap_or_else(|| match credentials.username.is_empty() {
+                    true => client::server_host(&credentials.server),
+                    false => credentials.username,
+                })
+        })
     }
 
     /// The configured server's host, since a self-hosted library has no address in common with
@@ -325,23 +330,10 @@ impl MusicProvider for SubsonicProvider {
 
     fn offline_playback(&self) -> Option<Arc<dyn PlaybackFactory>> {
         let remembered = auth::load(self.slug)?;
-        let signature = remembered
-            .signature
-            .clone()
-            .unwrap_or_else(|| auth::sign(&remembered.username, &remembered.password));
-        let client = SubsonicClient::new(
-            remembered.server,
-            remembered.username,
-            remembered.password,
-            &signature,
-            remembered
-                .libraries
-                .iter()
-                .map(|library| library.id)
-                .collect(),
-        )
-        .inspect_err(|error| log::warn!("subsonic: cannot build an offline client: {error:#}"))
-        .ok()?;
+        let client = remembered
+            .client(self.slug, remembered.library_ids())
+            .inspect_err(|error| log::warn!("subsonic: cannot build an offline client: {error:#}"))
+            .ok()?;
         Some(playback::factory(client))
     }
 
@@ -359,15 +351,13 @@ impl MusicProvider for SubsonicProvider {
             server,
             username,
             password,
+            api_key,
             name,
         } = method
         else {
             anyhow::bail!("subsonic signs in with a server address, username and password")
         };
-        if username.trim().is_empty() {
-            anyhow::bail!("the subsonic username is empty");
-        }
-        Self::connect(self.slug, server, username, password, name).await
+        Self::connect(self.slug, server, username, password, api_key, name).await
     }
 
     fn sign_out(&self) {
