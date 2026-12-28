@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
-use music::features::{PublicService, ServerShares, Stations};
+use logic::links;
+use music::features::{Profiles, PublicService, ServerShares, Stations};
 use music::link::{self, Linked};
 use music::universal::{self, Lookup};
 use music::{GenreItem, ItemId, MediaKind, MusicProvider, SavedArtist, SongRef};
@@ -105,7 +106,7 @@ async fn follow(providers: &[Arc<dyn MusicProvider>], slug: &str, short: &str) -
         })
 }
 
-/// Reads the item a link points at, or nothing for a kind the phone has no page for.
+/// Reads the item a link points at, or nothing for what the phone has no page for.
 async fn item(
     accounts: &Accounts,
     slug: &str,
@@ -152,7 +153,16 @@ async fn item(
             let station = stations.station(&id).await?;
             return Ok(accounts.copier(slug).item(&GenreItem::Station(station)));
         }
-        Linked::User(_) | Linked::Jam(_) | Linked::Short => return Ok(None),
+        Linked::User(id) => {
+            let Some(profiles) = signed.features.get::<dyn Profiles>() else {
+                return Ok(None);
+            };
+            let account = profiles.account(&id).await?;
+            Item::Account {
+                account: accounts.copier(slug).account(&account),
+            }
+        }
+        Linked::Jam(_) | Linked::Short => return Ok(None),
     }))
 }
 
@@ -217,8 +227,13 @@ pub(crate) async fn searched(
         Linked::Short => follow(&accounts.providers(), slug, text.trim()).await?,
         linked => linked,
     };
-    let found = item(accounts, slug, &signed, linked).await;
+    let found = async {
+        // A search lists music, so an account that puts some out is found as the artist it is.
+        let linked = links::as_music(linked, &signed.features).await?;
+        item(accounts, slug, &signed, linked).await
+    };
     let found = found
+        .await
         .inspect_err(|error| log::warn!("links: a searched link failed: {error:#}"))
         .ok()??;
     let name = match &found {
@@ -228,6 +243,7 @@ pub(crate) async fn searched(
         Item::Artist { artist } => artist.name.clone(),
         Item::Genre { genre } => genre.name.clone(),
         Item::Station { station } => station.name.clone(),
+        Item::Account { account } => account.name.clone(),
     };
     Some((found, name))
 }
