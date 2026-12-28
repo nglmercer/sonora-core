@@ -5,12 +5,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::session::Session;
 use anyhow::{Context as _, Result};
 use futures::{Stream, StreamExt as _, TryStreamExt as _, stream};
-use spotifyapis::id::{base62, raw_id};
-use spotifyapis::proto::extended_metadata::ImageSize;
-use spotifyapis::proto::extended_metadata::{
+use spotiffi::id::{base62, raw_id};
+use spotiffi::proto::extended_metadata::{
     Album as AlbumMessage, Artist as ArtistMessage, Track as TrackMessage,
 };
-use spotifyapis::proto::extended_metadata::{MetadataMessage, MetadataPayload};
+use spotiffi::proto::extended_metadata::{MetadataMessage, MetadataPayload};
 use tokio::sync::mpsc;
 
 use super::albums::{ALBUM_PREFIX, hydrate_saved_albums};
@@ -19,13 +18,13 @@ use music::{
     ArtistRef, GenreItem, ItemId, Page, PinTarget, PinTargetKind, SavedCollectionPages, Track,
     TrackId, TrackMeta,
 };
-use spotifyapis::proto::collection::{CollectionItem, DeltaRequest, PageRequest, WriteRequest};
-use spotifyapis::proto::extended_metadata::{
+use spotiffi::proto::collection::{CollectionItem, DeltaRequest, PageRequest, WriteRequest};
+use spotiffi::proto::extended_metadata::{
     AudioAttributes, ExtensionKind, MetadataKey, Reputation, TrackDescriptors,
 };
 
 const LIKED_TRACKS: &str = "spotify:collection:tracks";
-pub(super) use spotifyapis::id::TRACK_PREFIX;
+pub(super) use spotiffi::id::TRACK_PREFIX;
 const UNKNOWN: &str = "Unknown";
 pub(super) const BATCH: usize = 500;
 pub(super) const TRACK_DETAILS: &[ExtensionKind] = &[
@@ -155,10 +154,7 @@ pub(super) async fn available_tracks(
     session: &Session,
     ids: &[String],
 ) -> Result<HashMap<String, Track>> {
-    let uris: Vec<_> = ids
-        .iter()
-        .map(|id| spotifyapis::id::track_uri(id))
-        .collect();
+    let uris: Vec<_> = ids.iter().map(|id| spotiffi::id::track_uri(id)).collect();
     Ok(
         project_batch(session, &uris, TRACK_DETAILS, BATCH, true, take_track)
             .await?
@@ -385,7 +381,9 @@ pub(super) fn track_from(uri: &str, track: &TrackMessage) -> Track {
             .and_then(|album| base62(album.gid()))
             .map(ItemId::provider),
         cover: track.album.as_ref().and_then(cover_url).map(Into::into),
-        duration: Duration::from_millis(track.duration_ms.unwrap_or_default().max(0) as u64),
+        duration: music::length(Duration::from_millis(
+            track.duration_ms.unwrap_or_default().max(0) as u64,
+        )),
         added_at: None,
         release_date: track
             .album
@@ -434,20 +432,14 @@ fn non_empty(value: Option<&str>) -> Option<&str> {
 }
 
 fn cover_url(album: &AlbumMessage) -> Option<String> {
-    let smallest = album
+    let images = album
         .cover_group
         .as_ref()?
         .image
         .iter()
-        .filter(|image| image.file_id.is_some())
-        .min_by_key(|image| match image.size() {
-            ImageSize::Small => 0,
-            ImageSize::Default => 1,
-            ImageSize::Large => 2,
-            ImageSize::Xlarge => 3,
-        })?;
+        .filter(|image| image.file_id.is_some());
 
-    wire::image_url(smallest.file_id())
+    wire::image_url(wire::listed(images)?.file_id())
 }
 
 /// Pins or unpins an item in the set Spotify's own apps keep library pins in.

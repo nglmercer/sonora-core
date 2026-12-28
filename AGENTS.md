@@ -4,15 +4,16 @@ The part of Sonora every app shares: the providers, the sound path, lyrics, scro
 kept on disk and the rules of listening. No UI toolkit anywhere.
 
 [Sonora](https://github.com/sonorahq/sonora) for desktop wraps these crates in GPUI entities, and
-Sonora for iOS wraps them in one object that UniFFI turns into Swift. Each app pins one revision of
-this repository.
+Sonora for iOS and Android link `crates/mobile`, one object over the rest that UniFFI turns into Swift
+and Kotlin. The desktop pins one revision of this repository and the phones a commit with its builds.
 
 ## Crate layout
 
 ```
 crates/
   logic/      the rules of listening: play order, stations, library shelves, search ranking, home,
-              releases, lyrics lookup, downloads, playback clocks, playback on other devices
+              releases, lyrics lookup, downloads, playback clocks, playback on other devices, song
+              pages and comments
   archive/    what is kept on disk: catalog pages, library snapshots, lyrics sheets, history,
               downloads, radio stations, equalizer profiles, mosaics, listens waiting to be sent
   rooms/      Sonora Sessions: the protocol, the link to the server and finding shared songs here
@@ -22,8 +23,6 @@ crates/
   engine/     the one playback engine every provider plays through, Spotify included
   spotify/ youtube/ apple/ tidal/ deezer/ soundcloud/ subsonic/ jellyfin/ plex/ local/
               one crate per provider
-  spotifyapis/
-              Spotify's own protocol: OAuth, access point, spclient, dealer websocket and protobufs
   soloist/    Spotify's headless player: its download, pairing and the engine that drives it
   scrobble/   scrobbling to Last.fm, Libre.fm, ListenBrainz, Maloja and teal.fm
   lyrics/     LRC and TTML parsing, romanisation and the ranking of what every source found
@@ -33,12 +32,17 @@ crates/
   storage/    the state.sqlite and cache.sqlite paths, schema and connection setup
   agent/      the version and user agents Sonora introduces itself to services with
   widevine/   the Widevine CDM host, pssh and CENC fMP4 parsing, for any DRM'd provider
+  mobile/     what the phone apps link: the accounts, the player task, downloads and the library behind one
+              object, with the shapes Swift and Kotlin see
+  uniffi-bindgen/
+              writes the bindings of `mobile` from its built library
   probe/      ignored live tests against real accounts, and the lyrics probing examples
 ```
 
 Dependency direction is strict. Do not create a back edge:
 
 ```
+mobile → archive, rooms, providers, lyric-sources, scrobble, storage
 archive → logic, scrobble, storage
 rooms → logic → lyrics → music → sound
 providers → engine → music, sound
@@ -46,7 +50,7 @@ providers → lyrics
 lyric-sources → lyrics
 artwork, scrobble → music
 spotify → soloist → music
-spotify → spotifyapis
+spotify → spotiffi
 local → storage
 music → widevine
 anything → agent
@@ -70,12 +74,16 @@ anything → agent
 - **No UI toolkit, no app state.** Nothing here depends on `gpui`, Swift or a view. A rule takes what
   it needs as arguments and returns what to do. The app redraws, saves its settings, shows toasts
   and holds the tasks. Text for a listener is a Fluent key of the desktop app, never a sentence.
+- **`mobile` wraps and translates.** It does for the phones what `state` does for the desktop. A rule the
+  desktop follows too belongs in `logic`, what both keep on disk in `archive`. Whatever only one of
+  the phones has sits behind `cfg(target_os)` or a UniFFI trait the app implements. The desktop never
+  depends on it, so it never compiles it.
 - **Work that blocks says so.** `archive` blocks on sqlite and files, so its docs name it and an app
   calls it off its main thread. Code that spawns takes a `tokio::runtime::Handle`.
 - **Several apps read the same files.** A change to a table, a cache key or a serialized type has to
   read what the last release wrote.
 - **Never call the Spotify Web API.** No `reqwest` to `api.spotify.com`, no client secret, no
-  `rspotify`. Spotify data comes from spclient through `spotifyapis`, and auth uses Spotify's own
+  `rspotify`. Spotify data comes from spclient through `spotiffi`, and auth uses Spotify's own
   client id in `crates/spotify/src/auth.rs`.
 - **Never read `CARGO_PKG_VERSION`.** Services are told the version of the app through
   `agent::version`, which the app sets with `agent::introduce`.
@@ -109,8 +117,16 @@ cargo clippy --workspace --all-targets
 `--all-targets` included, and stays that way.
 
 `[patch.crates-io]` does not reach the workspaces that use these crates. When it changes here, copy
-it into the desktop's and the iOS app's `Cargo.toml` together with the new revision. The same goes
-for the `[profile.dev.package.…]` entries of the sound path.
+it into the desktop's `Cargo.toml` together with the new revision. The same goes for the
+`[profile.dev.package.…]` entries of the sound path. The phone apps build `mobile` in this workspace, so
+they follow by themselves. `vendor/rustls-platform-verifier` is there for Android alone and stays here.
+
+`scripts/mobile android|ios|ios-sim OUT` builds `mobile` and writes the library, its bindings and the
+licences of its crates. The phone apps link a published build of it and compile nothing. When one needs
+what is on main, run `gh workflow run mobile.yml`. It builds all three and publishes them as the package
+`ghcr.io/sonorahq/sonora-core` under the full commit, and `scripts/core --pin <commit>` in the app moves
+it there. This repository has no tags and no releases. To try a change out before
+that, build the app with `SONORA_CORE` set to this checkout.
 
 ## Code style
 

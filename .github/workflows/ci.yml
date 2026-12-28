@@ -92,25 +92,35 @@ jobs:
           --config 'profile.dev.package.engine.opt-level=0'
           --config 'profile.dev.package.sound.opt-level=0'
 
-  # What the iPhone app links has to compile for it. YouTube is left out, since QuickJS needs
-  # bindings generated for iOS, which the app's own manifest asks for.
-  ios:
-    name: check for aarch64-apple-ios
-    runs-on: macos-15
+  # What only a phone compiles, such as the bindings of QuickJS and the code behind `cfg(target_os)`.
+  phones:
+    name: clippy on ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-linux-android
+            os: ubuntu-24.04
+            clippy: cargo ndk --platform 26 -t arm64-v8a clippy
+          - target: aarch64-apple-ios
+            os: macos-15-intel
+            clippy: cargo clippy --target aarch64-apple-ios
     steps:
       - uses: actions/checkout@v7
 
       - name: rust toolchain
-        run: rustup toolchain install && rustup target add aarch64-apple-ios
+        run: rustup toolchain install && rustup target add ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: ios
+          key: phone-${{ matrix.target }}
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: check
-        run: >-
-          cargo check --locked --target aarch64-apple-ios
-          -p archive -p rooms -p logic -p scrobble -p lyric-sources
-          -p apple -p deezer -p jellyfin -p plex -p soundcloud -p spotify -p subsonic -p tidal
+      - name: android ndk
+        if: matrix.target == 'aarch64-linux-android'
+        uses: ./.github/actions/ndk
+
+      - name: clippy
+        run: ${{ matrix.clippy }} --locked -p mobile -- -D warnings

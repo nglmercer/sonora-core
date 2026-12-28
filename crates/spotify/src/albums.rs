@@ -3,10 +3,10 @@ use std::sync::Arc;
 
 use crate::session::Session;
 use anyhow::{Context as _, Result};
-use spotifyapis::proto::extended_metadata::Album as AlbumMessage;
-use spotifyapis::proto::extended_metadata::AlbumType;
-use spotifyapis::proto::extended_metadata::CopyrightType;
-use spotifyapis::proto::{collection::CollectionItem, extended_metadata::ExtensionKind};
+use spotiffi::proto::extended_metadata::Album as AlbumMessage;
+use spotiffi::proto::extended_metadata::AlbumType;
+use spotiffi::proto::extended_metadata::CopyrightType;
+use spotiffi::proto::{collection::CollectionItem, extended_metadata::ExtensionKind};
 
 use crate::{collection, wire};
 use music::{Album, AlbumDetail, ItemId, ReleaseType};
@@ -77,7 +77,7 @@ pub(super) fn track_uris(album: &AlbumMessage) -> impl Iterator<Item = String> +
         .disc
         .iter()
         .flat_map(|disc| &disc.track)
-        .filter_map(|track| spotifyapis::id::base62(track.gid.as_ref()?))
+        .filter_map(|track| spotiffi::id::base62(track.gid.as_ref()?))
         .map(|id| format!("{TRACK_PREFIX}{id}"))
 }
 
@@ -109,6 +109,7 @@ pub(super) fn album_from(uri: &str, album: &AlbumMessage) -> Album {
     let (artists, artist_refs) = collection::artists_from(&album.artist);
 
     Album {
+        explicit: false,
         id: ItemId::provider(uri.strip_prefix(ALBUM_PREFIX).unwrap_or(uri)),
         name: non_empty(album.name.as_deref())
             .unwrap_or(UNKNOWN)
@@ -181,7 +182,7 @@ fn cover(album: &AlbumMessage, large: bool) -> Option<String> {
         .filter(|image| image.file_id.is_some());
     let image = match large {
         true => images.max_by_key(|image| wire::image_width(image)),
-        false => images.min_by_key(|image| image.width()),
+        false => wire::listed(images),
     }?;
     wire::image_url(image.file_id())
 }

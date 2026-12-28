@@ -9,7 +9,7 @@ use futures::future::join_all;
 use super::{auth, search};
 use lyrics::{catalog, lrc};
 use music::{Lyrics, LyricsHit, LyricsLine, LyricsProvider, LyricsQuery, LyricsWord, Voice};
-use spotifyapis::proto::color_lyrics::{Line, Sheet, SyncData, SyncType};
+use spotiffi::proto::color_lyrics::{Line, Sheet, SyncData, SyncType};
 
 const SOURCE: &str = "Spotify";
 
@@ -159,5 +159,5 @@ fn segments(text: &str, data: &[SyncData]) -> Option<Vec<LyricsWord>> {
 }
 
 fn stamp(millis: i64) -> Option<Duration> {
-    Some(Duration::from_millis(millis.try_into().ok()?))
+    lyrics::stamp(millis.try_into().ok()?)
 }

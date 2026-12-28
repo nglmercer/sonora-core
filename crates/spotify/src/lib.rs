@@ -27,15 +27,17 @@ use async_trait::async_trait;
 
 use crate::playback::Factory;
 use music::features::{
-    AccountPages, AiMarks, ArtistBios, CollectionRadio, DownloadGap, Downloads, EditorsPicks,
-    FolderEdits, IsrcLookup, Keeps, NewReleases, Pins, Playcounts, PlaylistCovers, PlaylistFolders,
-    PlaylistOrder, PlaylistVisibility, PublicService, Qualities, Radio, ServiceIds, SmartShuffle,
+    AccountFollows, AiMarks, ArtistBios, Circles, CollectionRadio, DownloadGap, Downloads,
+    EditorsPicks, FolderEdits, IsrcLookup, Keeps, NewReleases, Pins, Playcounts, PlaylistCovers,
+    PlaylistFolders, PlaylistOrder, PlaylistVisibility, Profiles, PublicService, Qualities, Radio,
+    ServiceIds, SmartShuffle,
 };
 use music::{Features, MusicApi as _, MusicProvider, PlaybackFactory, ProviderSession, Shape};
 
 pub use auth::AuthConfig;
 pub use client::SpotifyClient;
 pub use lyrics::SpotifyLyrics;
+pub use spotiffi::auth::finish_renewals;
 
 pub struct SpotifyProvider {
     account: Arc<auth::Account>,
@@ -43,11 +45,23 @@ pub struct SpotifyProvider {
 }
 
 impl SpotifyProvider {
-    /// A smaller copy of a Spotify cover, portrait or playlist picture that still covers `edge`
-    /// physical pixels, for the artwork cache. `None` for a url Spotify's image server did not
-    /// hand out.
+    /// The smallest copy of a Spotify cover, portrait or playlist picture that covers `edge` physical
+    /// pixels, for the artwork cache. It is larger than the one the url names when that one is too
+    /// small. `None` when the url already fits or Spotify's image server did not hand it out.
     pub fn thumbnail_at(cover: &str, edge: u32) -> Option<String> {
         wire::thumbnail_at(cover, edge)
+    }
+
+    /// The copy lists show of a cover or portrait whose url names a smaller one, as versions before
+    /// kept them. `None` for every other url.
+    pub fn listed_at(cover: &str) -> Option<String> {
+        wire::listed_at(cover)
+    }
+
+    /// The large copy of an album cover, worked out without an account. `None` for a url Spotify's
+    /// image server did not hand out.
+    pub fn large_at(cover: &str) -> Option<String> {
+        wire::cover_at(cover, music::CoverSize::Large)
     }
 
     pub fn new(config: AuthConfig) -> Self {
@@ -93,7 +107,9 @@ impl SpotifyProvider {
             .with::<dyn FolderEdits>(client.clone())
             .with::<dyn IsrcLookup>(client.clone())
             .with::<dyn AiMarks>(marks)
-            .fact(AccountPages::Profiles)
+            .with::<dyn Profiles>(client.clone())
+            .with::<dyn Circles>(client.clone())
+            .with::<dyn AccountFollows>(client.clone())
             .fact(Playcounts)
             .fact(Keeps)
             .fact(Downloads)
@@ -125,7 +141,7 @@ impl MusicProvider for SpotifyProvider {
     }
 
     fn network_probe(&self) -> Option<futures::future::BoxFuture<'static, bool>> {
-        Some(Box::pin(spotifyapis::reachable()))
+        Some(Box::pin(spotiffi::reachable()))
     }
 
     fn public_art(&self) -> bool {
