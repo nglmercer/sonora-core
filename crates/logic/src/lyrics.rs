@@ -104,9 +104,8 @@ pub async fn gather(
             let mut found = search_matches(provider.as_ref(), &query, &query).await;
             if found.as_ref().is_some_and(Vec::is_empty)
                 && let Some(retry) = loose_query(&query)
-                && let Some(retried) = search_matches(provider.as_ref(), &retry, &query).await
             {
-                found = Some(retried);
+                found = search_matches(provider.as_ref(), &retry, &query).await;
             }
             (name, found)
         });
