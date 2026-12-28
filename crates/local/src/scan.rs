@@ -183,17 +183,15 @@ fn scan_running(
         &issues,
         reread,
     );
+    // Rows of a folder that is no longer in the library stay in the index and are never read again,
+    // so they must not hold an album back.
     let held_albums: HashSet<&ItemId> = {
         let unread = issues.lock().unwrap_or_else(|error| error.into_inner());
         let unread: HashSet<&Path> = unread.iter().map(|(path, _)| path.as_path()).collect();
         remembered
             .files
             .iter()
-            .filter(|(path, _)| {
-                unread.contains(path.as_path())
-                    || failed(path)
-                    || !reached.iter().any(|root| path.starts_with(root))
-            })
+            .filter(|(path, _)| unread.contains(path.as_path()) || failed(path))
             .filter_map(|(_, known)| known.tagged.track.album_id.as_ref())
             .collect()
     };
@@ -1406,94 +1404,84 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn scanning_one_root_first_does_not_alias_a_split_legacy_album() {
+    fn an_unreadable_member_holds_a_split_legacy_album_until_it_is_read() {
         let _scanning = alone();
-        let (root, dir, index) = scratch();
-        let (roots, old) = split_legacy_album(root.path(), &dir, &index);
-
-        let first = scan(&roots[..1], &dir, &index);
-        assert_eq!(first.tracks[0].album_id.as_ref(), Some(&old));
-        assert!(first.report.moved_albums.is_empty());
-
-        let path = roots[1].join("Music/01.flac");
-        let saved = fs::read(&path).unwrap();
-        let date = fs::metadata(&path).unwrap().modified().unwrap();
-        fs::write(&path, vec![0; saved.len()]).unwrap();
-        let unreadable = scan(&roots, &dir, &index);
-        assert!(
-            unreadable
-                .tracks
-                .iter()
-                .all(|track| track.album_id.as_ref() == Some(&old))
-        );
-        assert!(unreadable.report.moved_albums.is_empty());
-        fs::write(&path, saved).unwrap();
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_times(fs::FileTimes::new().set_modified(date))
-            .unwrap();
-
-        let both = scan(&roots, &dir, &index);
-        assert_eq!(both.albums.len(), 2);
-        assert!(both.albums.iter().all(|album| album.id != old));
-        assert!(both.report.moved_albums.is_empty());
-    }
-
-    #[test]
-    fn a_renamed_member_keeps_its_legacy_album_until_other_roots_are_checked() {
-        let _scanning = alone();
-        let (root, dir, index) = scratch();
-        let (roots, old) = split_legacy_album(root.path(), &dir, &index);
-        let from = roots[0].join("Music/01.flac");
-        let to = roots[0].join("Renamed/01.flac");
-        fs::create_dir(to.parent().unwrap()).unwrap();
-        fs::rename(&from, &to).unwrap();
-        index.distrust();
-
-        let first = scan(&roots[..1], &dir, &index);
-        assert_eq!(first.tracks[0].album_id.as_ref(), Some(&old));
-        assert_eq!(
-            first.report.moved,
-            [(
-                wire::track_id(&from).to_string(),
-                wire::track_id(&to).to_string()
-            )]
-        );
-        assert!(first.report.moved_albums.is_empty());
-
-        let both = scan(&roots, &dir, &index);
-        assert_eq!(both.albums.len(), 2);
-        assert!(both.albums.iter().all(|album| album.id != old));
-        assert!(both.report.moved_albums.is_empty());
-    }
-
-    #[test]
-    fn a_changed_member_counts_towards_a_legacy_album_split() {
-        let _scanning = alone();
-        for partial_first in [false, true] {
+        for renamed in [false, true] {
             let (root, dir, index) = scratch();
             let (roots, old) = split_legacy_album(root.path(), &dir, &index);
-            let path = roots[0].join("Music/01.flac");
-            fs::File::options()
-                .write(true)
-                .open(path)
-                .unwrap()
-                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000))
-                .unwrap();
-            if partial_first {
-                index.distrust();
-                let first = scan(&roots[..1], &dir, &index);
-                assert_eq!(first.tracks[0].album_id.as_ref(), Some(&old));
-                assert!(first.report.moved_albums.is_empty());
+            if renamed {
+                let to = roots[0].join("Renamed/01.flac");
+                fs::create_dir(to.parent().unwrap()).unwrap();
+                fs::rename(roots[0].join("Music/01.flac"), &to).unwrap();
             }
+            let path = roots[1].join("Music/01.flac");
+            let saved = fs::read(&path).unwrap();
+            let date = fs::metadata(&path).unwrap().modified().unwrap();
+            fs::write(&path, vec![0; saved.len()]).unwrap();
+            index.distrust();
+            let unreadable = scan(&roots, &dir, &index);
+            assert!(
+                unreadable
+                    .tracks
+                    .iter()
+                    .all(|track| track.album_id.as_ref() == Some(&old))
+            );
+            assert_eq!(unreadable.report.moved.len(), usize::from(renamed));
+            assert!(unreadable.report.moved_albums.is_empty());
+
+            fs::write(&path, saved).unwrap();
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(date))
+                .unwrap();
             index.distrust();
             let both = scan(&roots, &dir, &index);
             assert_eq!(both.albums.len(), 2);
             assert!(both.albums.iter().all(|album| album.id != old));
             assert!(both.report.moved_albums.is_empty());
         }
+    }
+
+    #[test]
+    fn a_removed_root_does_not_hold_a_legacy_album() {
+        let _scanning = alone();
+        let (root, dir, index) = scratch();
+        let (roots, old) = split_legacy_album(root.path(), &dir, &index);
+        let folder = roots[0].join("Music");
+        let new = ItemId::local(wire::album_id(&folder.to_string_lossy(), "Music"));
+
+        let left = scan(&roots[..1], &dir, &index);
+        assert_eq!(left.tracks[0].album_id.as_ref(), Some(&new));
+        assert_eq!(
+            left.report.moved_albums,
+            [(old.to_string(), new.to_string())]
+        );
+        assert_eq!(
+            index.load().files[&folder.join("01.flac")]
+                .tagged
+                .album_identity_current,
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn a_changed_member_counts_towards_a_legacy_album_split() {
+        let _scanning = alone();
+        let (root, dir, index) = scratch();
+        let (roots, old) = split_legacy_album(root.path(), &dir, &index);
+        fs::File::options()
+            .write(true)
+            .open(roots[0].join("Music/01.flac"))
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000))
+            .unwrap();
+        index.distrust();
+        let both = scan(&roots, &dir, &index);
+        assert_eq!(both.albums.len(), 2);
+        assert!(both.albums.iter().all(|album| album.id != old));
+        assert!(both.report.moved_albums.is_empty());
     }
 
     #[test]
@@ -1521,7 +1509,6 @@ pub(super) mod tests {
         row.as_object_mut()
             .unwrap()
             .remove("album_identity_current");
-        row["album_identity_read"] = true.into();
         row["track"]["album"] = "CD1".into();
         row["track"]["album_id"] = serde_json::to_value(&old).unwrap();
         db.execute("UPDATE local_files SET track = ?1", [row.to_string()])
