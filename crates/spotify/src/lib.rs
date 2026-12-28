@@ -27,9 +27,10 @@ use async_trait::async_trait;
 
 use crate::playback::Factory;
 use music::features::{
-    AccountPages, AiMarks, ArtistBios, CollectionRadio, DownloadGap, Downloads, EditorsPicks,
-    FolderEdits, IsrcLookup, Keeps, NewReleases, Pins, Playcounts, PlaylistCovers, PlaylistFolders,
-    PlaylistOrder, PlaylistVisibility, PublicService, Qualities, Radio, ServiceIds, SmartShuffle,
+    AccountFollows, AiMarks, ArtistBios, Circles, CollectionRadio, DownloadGap, Downloads,
+    EditorsPicks, FolderEdits, IsrcLookup, Keeps, NewReleases, Pins, Playcounts, PlaylistCovers,
+    PlaylistFolders, PlaylistOrder, PlaylistVisibility, Profiles, PublicService, Qualities, Radio,
+    ServiceIds, SmartShuffle,
 };
 use music::{Features, MusicApi as _, MusicProvider, PlaybackFactory, ProviderSession, Shape};
 
@@ -44,9 +45,9 @@ pub struct SpotifyProvider {
 }
 
 impl SpotifyProvider {
-    /// A smaller copy of a Spotify cover, portrait or playlist picture that still covers `edge`
-    /// physical pixels, for the artwork cache. `None` for a url Spotify's image server did not
-    /// hand out.
+    /// The smallest copy of a Spotify cover, portrait or playlist picture that covers `edge` physical
+    /// pixels, for the artwork cache. It is larger than the one the url names when that one is too
+    /// small. `None` when the url already fits or Spotify's image server did not hand it out.
     pub fn thumbnail_at(cover: &str, edge: u32) -> Option<String> {
         wire::thumbnail_at(cover, edge)
     }
@@ -106,7 +107,9 @@ impl SpotifyProvider {
             .with::<dyn FolderEdits>(client.clone())
             .with::<dyn IsrcLookup>(client.clone())
             .with::<dyn AiMarks>(marks)
-            .fact(AccountPages::Profiles)
+            .with::<dyn Profiles>(client.clone())
+            .with::<dyn Circles>(client.clone())
+            .with::<dyn AccountFollows>(client.clone())
             .fact(Playcounts)
             .fact(Keeps)
             .fact(Downloads)
