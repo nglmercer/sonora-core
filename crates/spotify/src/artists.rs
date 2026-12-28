@@ -5,7 +5,7 @@ use anyhow::{Context as _, Result};
 use futures::{StreamExt as _, stream};
 use jiff::civil::Date;
 use spotiffi::proto::extended_metadata::{
-    Album as AlbumMessage, AlbumGroup, AlbumType, Artist as ArtistMessage, ArtistHeadline, Image,
+    Album as AlbumMessage, AlbumGroup, Artist as ArtistMessage, ArtistHeadline, Image,
     RelatedCreators, RelatedEntities, Reputation, VisualIdentity,
 };
 
@@ -287,19 +287,45 @@ fn catalogue_from(
     }
 }
 
-/// Keeps Spotify's ranked tracks first, then adds the artist's playable discography.
+/// The songs Play on an artist starts with. When the releases cannot be read, Spotify's ranked
+/// tracks alone are enough.
 pub async fn tracks(session: &Session, artist_id: &str) -> Result<Vec<Track>> {
+    let (tracks, _, release_error) = songs(session, artist_id).await?;
+    let tracks = music::artist_songs(tracks, artist_id);
+    if let Some(error) = release_error {
+        if tracks.is_empty() {
+            return Err(error);
+        }
+        log::warn!("artists: cannot read releases for {artist_id}: {error:#}");
+    }
+    Ok(tracks)
+}
+
+/// Every song of the artist, or an error when the releases cannot be read, so a page never takes
+/// the ranked tracks for all of them.
+pub async fn all_tracks(session: &Session, artist_id: &str) -> Result<Vec<Track>> {
+    match songs(session, artist_id).await? {
+        (tracks, releases, None) => Ok(music::discography(
+            music::credited(tracks, artist_id),
+            &music::newest_first(releases),
+        )),
+        (.., Some(error)) => Err(error),
+    }
+}
+
+/// Keeps Spotify's ranked tracks first, then adds the artist's playable discography, each song as
+/// often as it was released. The releases come beside the tracks, or else an error that says they
+/// are missing from them.
+async fn songs(
+    session: &Session,
+    artist_id: &str,
+) -> Result<(Vec<Track>, Vec<Album>, Option<anyhow::Error>)> {
     let artist = metadata(session, artist_id).await?;
     let mut ranked = ranked_tracks(session, &artist).await;
     let uris = release_uris(&artist);
-    let (mut known, mut release_error) = match albums::project(session, &uris, |_, album| {
-        let group = match album.album_type() {
-            AlbumType::Album | AlbumType::Ep => 0,
-            AlbumType::Single => 1,
-            _ => 2,
-        };
-        let order = (group, std::cmp::Reverse(albums::release_date(album)));
-        (order, albums::track_uris(album).collect::<Vec<_>>())
+    let (mut known, mut release_error) = match albums::project(session, &uris, |uri, album| {
+        let songs: Vec<_> = albums::track_uris(album).collect();
+        (albums::album_from(uri, album), songs)
     })
     .await
     {
@@ -307,15 +333,15 @@ pub async fn tracks(session: &Session, artist_id: &str) -> Result<Vec<Track>> {
         Err(error) if !ranked.is_empty() => (Default::default(), Some(error)),
         Err(error) => return Err(error),
     };
-    let mut releases: Vec<_> = uris.iter().filter_map(|uri| known.remove(uri)).collect();
-    releases.sort_by_key(|(order, _)| *order);
+    let (releases, listed): (Vec<Album>, Vec<Vec<String>>) =
+        uris.iter().filter_map(|uri| known.remove(uri)).unzip();
 
     let mut seen: HashSet<_> = ranked.iter().cloned().collect();
     let ranked_count = ranked.len();
     ranked.extend(
-        releases
+        listed
             .into_iter()
-            .flat_map(|(_, tracks)| tracks)
+            .flatten()
             .filter(|uri| seen.insert(uri.clone())),
     );
     let mut known = collection::metadata(session, &ranked)
@@ -333,14 +359,7 @@ pub async fn tracks(session: &Session, artist_id: &str) -> Result<Vec<Track>> {
         .collect();
     other.sort_by_key(|track| std::cmp::Reverse(track.popularity));
     ranked.extend(other);
-    let tracks = music::artist_songs(ranked, artist_id);
-    if let Some(error) = release_error {
-        if tracks.is_empty() {
-            return Err(error);
-        }
-        log::warn!("artists: cannot read releases for {artist_id}: {error:#}");
-    }
-    Ok(tracks)
+    Ok((ranked, releases, release_error))
 }
 
 pub async fn profile(session: &Session, artist_id: &str) -> Result<ArtistProfile> {

@@ -10,6 +10,7 @@ uniffi::setup_scaffolding!();
 mod android;
 mod apple;
 mod arrange;
+mod artist_songs;
 mod borrowed;
 mod browse;
 mod catalogue;
@@ -82,7 +83,7 @@ pub use lyrics::{
     Lyrics, LyricsAnswer, LyricsLane, LyricsLine, LyricsListener, LyricsSubmitter, LyricsWord,
 };
 pub use models::*;
-pub use opened::ReleasePage;
+pub use opened::{DiscographyKind, DiscographyList, ReleasePage};
 pub use player::{
     Listener, Origin, OriginKind, Playback, PlayerNotice, Problem, Queue, Queued, QueuedAs, Repeat,
     SessionMember, SessionNotice, SessionServerAnswer, SessionWait, SharedSession, SkippedPart,

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context as _, Result, bail};
 use async_trait::async_trait;
 use engine::Loudness;
-use futures::{StreamExt as _, stream};
+use futures::{StreamExt as _, TryStreamExt as _, stream};
 use music::Library;
 use music::answer::{self, Bounded as _, MOST_ENTRIES};
 use music::cover::{self, CoverLimits};
@@ -21,7 +21,7 @@ use music::fitted;
 use music::order;
 use music::smart::SmartPlaylistUpdate;
 use music::{
-    Album, AlbumCatalogue, AlbumDetail, Artist, ArtistProfile, Codec, CoverSize, Genre,
+    Album, AlbumCatalogue, AlbumDetail, Artist, ArtistProfile, ArtistRef, Codec, CoverSize, Genre,
     GenreDetail, GenreItem, GenreSection, HomeFeed, ItemId, MediaKind, MusicApi, Playlist,
     PlaylistDetail, Plays, RadioSeed, RadioStation, Report, SUGGESTIONS, SavedArtist,
     SmartPlaylist, SmartRules, StationDraft, Track, Transcode, UserProfile, distinct_covers,
@@ -51,6 +51,11 @@ const HOME_ALBUMS: i32 = 12;
 const RECENT_ALBUMS: i32 = 30;
 /// How many albums playing an artist or reading the history asks for at once.
 const ALBUM_READS: usize = 4;
+/// How many songs `getTopSongs` ranks for the artist page.
+const TOP_SONGS: i32 = 20;
+/// How many pages of songs that match an artist's name are read. A common word matches much of a
+/// library, and past this many the songs the artist only guests on are left out.
+const NAME_PAGES: usize = 10;
 const LIBRARY_PAGE: i32 = 500;
 /// One page of the library membership walk.
 const SCOPE_PAGE: i32 = 500;
@@ -346,15 +351,7 @@ impl SubsonicClient {
         let mut tracks: Vec<Track> = songs
             .into_iter()
             .map(|song| self.song(song))
-            .filter(|track| {
-                held.as_ref().is_none_or(|held| {
-                    track
-                        .album_id
-                        .as_ref()
-                        .map(ItemId::as_str)
-                        .is_some_and(|album| held.contains(album))
-                })
-            })
+            .filter(|track| on_held(track, held.as_deref()))
             .collect();
         self.mark_subtitles(&mut tracks).await;
         Some(tracks)
@@ -1079,6 +1076,80 @@ impl SubsonicClient {
         }
     }
 
+    /// Up to `count` songs the server ranks highest for the artist, which are none on a server that
+    /// ranks nothing. Only songs on `held` albums stay, since `getTopSongs` takes no library.
+    async fn ranked(&self, name: &str, count: i32, held: Option<&HashSet<String>>) -> Vec<Track> {
+        let ranked = self.client.get_top_songs(name, Some(count)).await;
+        let songs = ranked.unwrap_or_default().into_iter();
+        songs
+            .map(|song| self.song(song))
+            .filter(|track| on_held(track, held))
+            .collect()
+    }
+
+    /// The songs whose text matches `name`, which on Navidrome are all the songs of an artist of
+    /// that name and those they guest on. A server may refuse the search or hold back pages, so a
+    /// caller has to check the answer against the albums.
+    async fn songs_naming(&self, name: &str) -> Result<Vec<Track>> {
+        let mut paged = Paged::default();
+        let mut tracks = Vec::new();
+        let mut offset = 0;
+        for _ in 0..NAME_PAGES {
+            let options = self.scoped(
+                Search3Options::new()
+                    .artist_count(0)
+                    .album_count(0)
+                    .song_count(LIBRARY_PAGE)
+                    .song_offset(offset),
+            );
+            let songs = match self.client.search3(name, &options).await.map_err(bare) {
+                Ok(found) => found.song,
+                Err(error @ opensubsonic::Error::Api(_)) => {
+                    log::warn!(
+                        "subsonic: the server refuses to search an artist's songs: {error:#}"
+                    );
+                    return Ok(tracks);
+                }
+                Err(error) => return Err(error).context("cannot search the songs of the artist"),
+            };
+            offset += songs.len() as i32;
+            let ids: Vec<String> = songs.iter().map(|song| song.id.clone()).collect();
+            let (fresh, turn) = paged.absorb(&ids);
+            let songs = songs.into_iter().zip(fresh).filter(|(_, fresh)| *fresh);
+            tracks.extend(songs.map(|(song, _)| self.song(song)));
+            match turn {
+                Turn::More => {}
+                Turn::End => return Ok(tracks),
+                Turn::Stalled => break,
+            }
+        }
+        log::info!("subsonic: the search for {name} stopped after {offset} songs");
+        Ok(tracks)
+    }
+
+    /// The album and its songs in the order it is heard, with no subtitles marked.
+    async fn read_album(&self, album_id: &str) -> Result<AlbumDetail> {
+        let detail = self
+            .client
+            .get_album(album_id)
+            .await
+            .map_err(bare)
+            .with_context(|| format!("cannot load the album {album_id}"))?;
+        let album = self.detail_album(&detail, detail.song.len());
+        let mut tracks: Vec<Track> = detail
+            .song
+            .into_iter()
+            .map(|song| self.song(song))
+            .collect();
+        album.date_tracks(&mut tracks);
+        as_heard(&mut tracks);
+        Ok(AlbumDetail {
+            album,
+            tracks,
+            release_at: None,
+        })
+    }
+
     /// The other versions of the album the page shows, then up to `SUGGESTIONS` of the artist's
     /// other albums, each once. Both come from the artist's albums in the chosen library.
     async fn more_from_artist(
@@ -1243,43 +1314,27 @@ impl MusicApi for SubsonicClient {
         // holds too. If the library cannot be read the page fails rather than showing the whole
         // server.
         let held = self.library_albums().await?;
-        let keep_held = |tracks: &mut Vec<Track>| {
-            if let Some(held) = &held {
-                tracks.retain(|track| {
-                    track
-                        .album_id
-                        .as_ref()
-                        .map(ItemId::as_str)
-                        .is_some_and(|album| held.contains(album))
-                });
-            }
-        };
-
-        let mut top_tracks: Vec<Track> = match self.client.get_top_songs(&name, Some(20)).await {
-            Ok(songs) => songs.into_iter().map(|song| self.song(song)).collect(),
-            Err(_) => Vec::new(),
-        };
-        keep_held(&mut top_tracks);
+        let held = held.as_deref();
+        let mut top_tracks = self.ranked(&name, TOP_SONGS, held).await;
         if top_tracks.is_empty()
             && let Ok(similar) = self
                 .client
                 .search3(&name, &self.scoped(Search3Options::new().song_count(10)))
                 .await
-                .map_err(bare)
         {
             top_tracks = similar
                 .song
                 .into_iter()
                 .map(|song| self.song(song))
+                .filter(|track| on_held(track, held))
                 .collect();
-            keep_held(&mut top_tracks);
         }
         self.mark_subtitles(&mut top_tracks).await;
 
         let albums = detail
             .album
             .into_iter()
-            .filter(|album| held.as_ref().is_none_or(|held| held.contains(&album.id)))
+            .filter(|album| held.is_none_or(|held| held.contains(&album.id)))
             .map(|album| self.convert_album(album))
             .collect();
 
@@ -1313,6 +1368,74 @@ impl MusicApi for SubsonicClient {
             }
         }
         Ok(music::artist_songs(tracks, artist_id))
+    }
+
+    /// Every release and the songs the artist only guests on. A search for the name answers most of it in a few requests, and a release it does
+    /// not hold whole is read on its own. A request that goes unanswered fails the list, since an
+    /// app keeps the answer as complete.
+    async fn all_artist_tracks(&self, artist_id: &str) -> Result<Vec<Track>> {
+        let held = self.library_albums().await?;
+        let held = held.as_deref();
+        let detail = self
+            .client
+            .get_artist(artist_id)
+            .await
+            .map_err(bare)
+            .context("cannot load the artist")?;
+        let releases = detail
+            .album
+            .into_iter()
+            .filter(|album| held.is_none_or(|held| held.contains(&album.id)))
+            .map(|album| self.convert_album(album))
+            .collect();
+        let releases = music::newest_first(releases);
+        let named = self.songs_naming(&detail.name).await?;
+
+        let places: HashMap<ItemId, usize> = releases
+            .iter()
+            .enumerate()
+            .map(|(at, album)| (album.id.clone(), at))
+            .collect();
+        let place = |track: &Track| places.get(track.album_id.as_ref()?).copied();
+        let mut found = vec![Vec::new(); releases.len()];
+        let mut guested = Vec::new();
+        for track in named {
+            match place(&track) {
+                Some(at) => found[at].push(track),
+                None if names(&track.artist_refs, artist_id) && on_held(&track, held) => {
+                    guested.push(track)
+                }
+                None => {}
+            }
+        }
+        // a server may list the albums an artist only guests on as well
+        let own = |album: &Album| {
+            album.artist_refs.iter().all(|artist| artist.id.is_none())
+                || names(&album.artist_refs, artist_id)
+        };
+        let songs: Vec<Vec<Track>> = stream::iter(releases.clone().into_iter().zip(found))
+            .map(|(album, mut songs)| async move {
+                if album.track_count == 0 || songs.len() < album.track_count as usize {
+                    songs = self.read_album(album.id.as_str()).await?.tracks;
+                    for song in &mut songs {
+                        // a server may leave the album out of the songs it lists on it
+                        song.album_id.get_or_insert_with(|| album.id.clone());
+                    }
+                }
+                if !own(&album) {
+                    album.date_tracks(&mut songs);
+                    songs.retain(|song| names(&song.artist_refs, artist_id));
+                }
+                anyhow::Ok(songs)
+            })
+            .buffered(ALBUM_READS)
+            .try_collect()
+            .await?;
+        guested.extend(songs.into_iter().flatten());
+        let releases: Vec<Album> = releases.into_iter().filter(own).collect();
+        let mut tracks = music::discography(guested, &releases);
+        self.mark_subtitles(&mut tracks).await;
+        Ok(tracks)
     }
 
     async fn artist_profile(&self, artist_id: &str) -> Result<ArtistProfile> {
@@ -1674,31 +1797,9 @@ impl MusicApi for SubsonicClient {
     }
 
     async fn album(&self, album_id: &str) -> Result<AlbumDetail> {
-        let detail = self
-            .client
-            .get_album(album_id)
-            .await
-            .map_err(bare)
-            .with_context(|| format!("cannot load the album {album_id}"))?;
-        let album = self.detail_album(&detail, detail.song.len());
-        let mut tracks: Vec<Track> = detail
-            .song
-            .into_iter()
-            .map(|song| self.song(song))
-            .collect();
-        self.mark_subtitles(&mut tracks).await;
-        album.date_tracks(&mut tracks);
-        // a server answers in whatever order it keeps; an album is heard in disc and track order
-        tracks.sort_by(|a, b| {
-            (a.disc_number, a.track_number)
-                .cmp(&(b.disc_number, b.track_number))
-                .then_with(|| a.name.cmp(&b.name))
-        });
-        Ok(AlbumDetail {
-            album,
-            tracks,
-            release_at: None,
-        })
+        let mut detail = self.read_album(album_id).await?;
+        self.mark_subtitles(&mut detail.tracks).await;
+        Ok(detail)
     }
 
     async fn album_tracks(&self, album_id: &str) -> Result<Vec<Track>> {
@@ -2600,6 +2701,31 @@ pub fn thumbnail_at(url: &str, edge: u32) -> Option<String> {
     Some(format!("{base}&size={side}"))
 }
 
+/// Whether a song sits on one of the chosen libraries' albums, or that no library is
+/// chosen.
+fn on_held(track: &Track, held: Option<&HashSet<String>>) -> bool {
+    held.is_none_or(|held| {
+        let album = track.album_id.as_ref().map(ItemId::as_str);
+        album.is_some_and(|album| held.contains(album))
+    })
+}
+
+/// Whether `artists` hold the artist by id, not only by a name.
+fn names(artists: &[ArtistRef], artist_id: &str) -> bool {
+    let mut ids = artists.iter().filter_map(|artist| artist.id.as_ref());
+    ids.any(|id| id.as_str() == artist_id)
+}
+
+/// Puts the songs of an album in disc and track order, since a server answers in whatever order it
+/// keeps.
+fn as_heard(tracks: &mut [Track]) {
+    tracks.sort_by(|a, b| {
+        (a.disc_number, a.track_number)
+            .cmp(&(b.disc_number, b.track_number))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+}
+
 fn source_genre(source: SourceGenre) -> Genre {
     let mut name = source.name;
     let id = ItemId::provider(name.clone());
@@ -2937,8 +3063,26 @@ mod tests {
             .to_string();
         }
         let inner = match endpoint {
+            "getArtist" if target.contains("id=ar-2") => {
+                r#""artist": {"id": "ar-2", "name": "Muse", "album": [{"id": "al-whole", "name": "Whole", "songCount": 2, "year": 2001}, {"id": "al-part", "name": "Part", "songCount": 2, "year": 2009}, {"id": "al-comp", "name": "Sampler", "songCount": 2, "year": 1999, "artistId": "ar-9", "artist": "Other"}]}"#.to_owned()
+            }
+            "getArtist" if target.contains("id=ar-3") => {
+                r#""artist": {"id": "ar-3", "name": "Gone", "album": [{"id": "al-gone", "name": "Gone", "songCount": 2}]}"#.to_owned()
+            }
             "getArtist" => {
                 r#""artist": {"id": "ar-1", "name": "Incubus", "album": [{"id": "al-in", "name": "Morning View"}, {"id": "al-out", "name": "Morning View"}]}"#.to_owned()
+            }
+            "getAlbum" if target.contains("id=al-part") => {
+                r#""album": {"id": "al-part", "name": "Part", "songCount": 2, "song": [{"id": "p-2", "isDir": false, "title": "Second", "track": 2, "artistId": "ar-2", "artist": "Muse"}, {"id": "p-1", "isDir": false, "title": "First", "track": 1, "artistId": "ar-2", "artist": "Muse"}]}"#.to_owned()
+            }
+            "getAlbum" if target.contains("id=al-comp") => {
+                r#""album": {"id": "al-comp", "name": "Sampler", "songCount": 2, "artistId": "ar-9", "artist": "Other", "song": [{"id": "c-1", "isDir": false, "title": "Theirs", "track": 1, "artistId": "ar-9", "artist": "Other"}, {"id": "c-2", "isDir": false, "title": "Ours", "track": 2, "artistId": "ar-2", "artist": "Muse"}]}"#.to_owned()
+            }
+            "getTopSongs" if target.contains("artist=Muse") => {
+                r#""topSongs": {"song": [{"id": "w-2", "isDir": false, "title": "Hit", "albumId": "al-whole", "artistId": "ar-2", "artist": "Muse"}]}"#.to_owned()
+            }
+            "search3" if target.contains("query=Muse") && target.contains("songOffset=0") => {
+                r#""searchResult3": {"song": [{"id": "g-1", "isDir": false, "title": "Guest", "albumId": "al-else", "artist": "Other", "artists": [{"id": "ar-9", "name": "Other"}, {"id": "ar-2", "name": "Muse"}]}, {"id": "x-1", "isDir": false, "title": "Museum", "albumId": "al-else", "artistId": "ar-9", "artist": "Other"}, {"id": "p-1", "isDir": false, "title": "First", "track": 1, "albumId": "al-part", "artistId": "ar-2", "artist": "Muse"}, {"id": "w-2", "isDir": false, "title": "Hit", "track": 2, "albumId": "al-whole", "artistId": "ar-2", "artist": "Muse"}, {"id": "w-1", "isDir": false, "title": "Opener", "track": 1, "albumId": "al-whole", "artistId": "ar-2", "artist": "Muse"}]}"#.to_owned()
             }
             "getTopSongs" => {
                 r#""topSongs": {"song": [{"id": "s-in", "isDir": false, "title": "Wish You Were Here", "albumId": "al-in"}, {"id": "s-out", "isDir": false, "title": "Wish You Were Here", "albumId": "al-out"}]}"#.to_owned()
@@ -3178,6 +3322,39 @@ mod tests {
                 .any(|request| request.contains("albumOffset=501")),
             "the membership walk should stop only at an empty page: {asked:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn all_songs_of_an_artist_read_only_the_albums_the_search_leaves_open() {
+        let stub = Stub::start().await;
+
+        let songs = stub.client(None).all_artist_tracks("ar-2").await.unwrap();
+
+        let ids: Vec<_> = songs.iter().filter_map(Track::provider_id).collect();
+        assert_eq!(ids, ["p-1", "p-2", "w-1", "w-2", "c-2", "g-1"]);
+        let asked = stub.asked();
+        let albums: Vec<_> = asked
+            .iter()
+            .filter(|asked| asked.contains("/getAlbum?"))
+            .collect();
+        assert!(
+            albums.len() == 2 && !albums.iter().any(|asked| asked.contains("id=al-whole")),
+            "{albums:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn all_songs_of_an_artist_stay_inside_the_chosen_library() {
+        let stub = Stub::start().await;
+        let songs = stub.client(Some(7)).all_artist_tracks("ar-2").await;
+        assert_eq!(songs.unwrap(), []);
+    }
+
+    #[tokio::test]
+    async fn an_album_that_cannot_be_read_fails_the_list_of_every_song() {
+        let stub = Stub::start().await;
+        let songs = stub.client(None).all_artist_tracks("ar-3").await;
+        assert!(songs.is_err(), "{songs:?}");
     }
 
     /// When the library's contents cannot be read, a scoped artist page fails visibly

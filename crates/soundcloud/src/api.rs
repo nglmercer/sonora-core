@@ -338,16 +338,68 @@ impl MusicApi for SoundCloudClient {
     /// The artist's popular tracks, then every other track they uploaded, newest first.
     async fn artist_tracks(&self, artist_id: &str) -> Result<Vec<Track>> {
         let id = numeric(artist_id)?;
-        let (popular, uploaded) = (
-            format!("users/{id}/toptracks"),
-            format!("users/{id}/tracks"),
-        );
-        let (top, uploads) =
-            futures::try_join!(self.get(&popular, &[]), self.all(&uploaded, &[], tracks))
-                .context("cannot load the artist's tracks")?;
-        let mut songs = tracks(&top);
-        songs.extend(uploads);
-        Ok(music::artist_songs(songs, id))
+        Ok(music::artist_songs(self.uploads(id).await?, id))
+    }
+
+    /// The songs of the artist's sets in their order and the uploads that are on none. A set can
+    /// hold songs the uploads lack, kept off the profile or uploaded by a label or a guest. A song
+    /// of somebody else joins only when it credits the artist, since a mixtape or a label's best of
+    /// is a set of other artists' songs.
+    async fn all_artist_tracks(&self, artist_id: &str) -> Result<Vec<Track>> {
+        let id = numeric(artist_id)?;
+        let path = format!("users/{id}/albums");
+        let sets = async {
+            self.all(&path, &[], |page| wire::rows(page).to_vec())
+                .await
+                .context("cannot load the artist's sets")
+        };
+        let (mut songs, sets) = futures::try_join!(self.uploads(id), sets)?;
+        let uploads: HashMap<String, Track> = songs
+            .iter()
+            .filter_map(|track| Some((track.provider_id()?.to_owned(), track.clone())))
+            .collect();
+        let mut asked = HashSet::new();
+        let stubs: Vec<String> = sets
+            .iter()
+            .flat_map(|set| wire::rows(&set["tracks"]))
+            .filter(|row| wire::stub(row) && wire::playable(row))
+            .filter_map(|row| wire::id(&row["id"]))
+            .filter(|id| !uploads.contains_key(id) && asked.insert(id.clone()))
+            .collect();
+        let read = self.raw_tracks(&stubs).await?;
+        let read: HashMap<String, &Value> = read
+            .iter()
+            .flat_map(wire::rows)
+            .filter_map(|row| Some((wire::id(&row["id"])?, row)))
+            .collect();
+
+        let albums = music::newest_first(releases(&sets));
+        for album in &albums {
+            let set = sets
+                .iter()
+                .find(|set| wire::id(&set["id"]).as_deref() == Some(album.id.as_str()));
+            let Some(set) = set else { continue };
+            for (number, row) in (1..).zip(wire::rows(&set["tracks"])) {
+                let Some(id) = wire::id(&row["id"]) else {
+                    continue;
+                };
+                let song = uploads.get(&id).cloned().or_else(|| {
+                    let row = match wire::stub(row) {
+                        true => read.get(&id)?,
+                        false => row,
+                    };
+                    wire::set_song(row, &set["user"])
+                });
+                songs.extend(song.map(|song| Track {
+                    album: album.name.as_str().into(),
+                    album_id: Some(album.id.clone()),
+                    album_artist: album.artists.as_str().into(),
+                    track_number: number,
+                    ..song
+                }));
+            }
+        }
+        Ok(music::discography(music::credited(songs, id), &albums))
     }
 
     async fn artist_profile(&self, artist_id: &str) -> Result<ArtistProfile> {
@@ -1206,6 +1258,21 @@ impl PlaylistVisibility for SoundCloudClient {
 }
 
 impl SoundCloudClient {
+    /// The popular tracks of the artist `id`, then all their uploads, newest first, with the
+    /// popular ones in there again.
+    async fn uploads(&self, id: &str) -> Result<Vec<Track>> {
+        let (popular, uploaded) = (
+            format!("users/{id}/toptracks"),
+            format!("users/{id}/tracks"),
+        );
+        let (top, uploads) =
+            futures::try_join!(self.get(&popular, &[]), self.all(&uploaded, &[], tracks))
+                .context("cannot load the artist's tracks")?;
+        let mut songs = tracks(&top);
+        songs.extend(uploads);
+        Ok(songs)
+    }
+
     /// The tracks the artist `id` uploaded on their own, newest first, as singles a page at a
     /// time. A song one of their sets holds is released there already and stays out, uploaded
     /// again apart from it too, and a page with nothing left in it reads on, so every page that
@@ -1329,8 +1396,8 @@ impl SoundCloudClient {
         })
     }
 
-    /// Tracks by id, the ones this session already read from memory and the rest `BATCH` to a
-    /// request and `FAN` requests at once. An id SoundCloud no longer serves is left out.
+    /// Tracks by id, the ones this session already read from memory and the rest from SoundCloud. An
+    /// id SoundCloud no longer serves is left out.
     async fn batch(&self, ids: &[String]) -> Result<HashMap<String, Track>> {
         let mut seen = HashSet::new();
         let unique: Vec<&String> = ids.iter().filter(|id| seen.insert(*id)).collect();
@@ -1342,22 +1409,7 @@ impl SoundCloudClient {
         if missing.is_empty() {
             return Ok(found);
         }
-        let joined: Vec<String> = missing
-            .chunks(BATCH)
-            .map(|chunk| {
-                chunk
-                    .iter()
-                    .map(|id| id.as_str())
-                    .collect::<Vec<_>>()
-                    .join(",")
-            })
-            .collect();
-        let answers: Vec<Value> = futures::stream::iter(joined)
-            .map(|ids| async move { self.get("tracks", &[("ids", ids.as_str())]).await })
-            .buffer_unordered(FAN)
-            .try_collect()
-            .await
-            .context("cannot load the tracks")?;
+        let answers = self.raw_tracks(&missing).await?;
         let read: HashMap<String, Track> = answers
             .iter()
             .flat_map(wire::rows)
@@ -1367,6 +1419,24 @@ impl SoundCloudClient {
         self.remember(&read);
         found.extend(read);
         Ok(found)
+    }
+
+    /// The answers for the tracks `ids`, `BATCH` to a request and `FAN` requests at once, in the
+    /// order of the ids.
+    async fn raw_tracks(&self, ids: &[impl AsRef<str>]) -> Result<Vec<Value>> {
+        let joined: Vec<String> = ids
+            .chunks(BATCH)
+            .map(|chunk| {
+                let ids: Vec<&str> = chunk.iter().map(AsRef::as_ref).collect();
+                ids.join(",")
+            })
+            .collect();
+        futures::stream::iter(joined)
+            .map(|ids| async move { self.get("tracks", &[("ids", ids.as_str())]).await })
+            .buffered(FAN)
+            .try_collect()
+            .await
+            .context("cannot load the tracks")
     }
 
     /// A set's tracks in its order, the stubs past its first few rows filled in from a batch.

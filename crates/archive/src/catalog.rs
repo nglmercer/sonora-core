@@ -5,7 +5,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use futures::StreamExt as _;
-use moka::{future::Cache, sync::Cache as SyncCache};
+use moka::{future::Cache, policy::EvictionPolicy, sync::Cache as SyncCache};
 use music::Features;
 use music::features::SongPages;
 use music::{
@@ -17,6 +17,8 @@ use tokio::sync::mpsc;
 use crate::playlist_pages::{self, PlaylistPages, Stamp};
 
 const ARTISTS: usize = 32;
+/// How many artists have every song of theirs at hand.
+const ARTIST_SONGS: usize = 8;
 const ARTIST_PROFILES: usize = 64;
 const ALBUMS: usize = 48;
 const ALBUM_CATALOGUES: usize = 48;
@@ -54,6 +56,10 @@ trait CatalogBackend: Send + Sync {
         _preview: mpsc::Sender<ArtistCatalogue>,
     ) -> Result<ArtistCatalogue> {
         self.artist_catalogue(id, known).await
+    }
+
+    async fn artist_songs(&self, id: &str) -> Result<Vec<Track>> {
+        Ok(self.artist(id).await?.top_tracks)
     }
 
     async fn artist_profile(&self, id: &str) -> Result<ArtistProfile>;
@@ -126,6 +132,11 @@ impl CatalogBackend for ApiBackend {
             .artist_catalogue_with_preview(id, known, preview)
             .await
     }
+    async fn artist_songs(&self, id: &str) -> Result<Vec<Track>> {
+        let mut songs = self.0.all_artist_tracks(id).await?;
+        music::share_text(&mut songs);
+        Ok(songs)
+    }
     async fn artist_profile(&self, id: &str) -> Result<ArtistProfile> {
         self.0.artist_profile(id).await
     }
@@ -189,7 +200,8 @@ impl CatalogBackend for ApiBackend {
     }
 }
 
-/// The latest answers of one kind. Several callers asking for the same id share one read.
+/// The latest answers of one kind. Several callers asking for the same id share one read, and the
+/// answer asked for longest ago makes room for a new one.
 pub struct CatalogCache<T> {
     cache: Cache<String, Arc<T>>,
     ready: SyncCache<String, Weak<T>>,
@@ -198,8 +210,14 @@ pub struct CatalogCache<T> {
 impl<T: Send + Sync + 'static> CatalogCache<T> {
     pub fn new(capacity: usize) -> Self {
         Self {
-            cache: Cache::new(capacity as u64),
-            ready: SyncCache::new(capacity as u64),
+            cache: Cache::builder()
+                .max_capacity(capacity as u64)
+                .eviction_policy(EvictionPolicy::lru())
+                .build(),
+            ready: SyncCache::builder()
+                .max_capacity(capacity as u64)
+                .eviction_policy(EvictionPolicy::lru())
+                .build(),
         }
     }
 
@@ -267,6 +285,7 @@ pub struct CatalogSource {
     backend: Arc<dyn CatalogBackend>,
     artists: CatalogCache<Artist>,
     catalogues: CatalogCache<ArtistCatalogue>,
+    artist_songs: CatalogCache<Vec<Track>>,
     artist_profiles: CatalogCache<ArtistProfile>,
     albums: CatalogCache<AlbumDetail>,
     album_catalogues: CatalogCache<AlbumCatalogue>,
@@ -325,6 +344,7 @@ impl CatalogSource {
             backend,
             artists: CatalogCache::new(ARTISTS),
             catalogues: CatalogCache::new(ARTISTS),
+            artist_songs: CatalogCache::new(ARTIST_SONGS),
             artist_profiles: CatalogCache::new(ARTIST_PROFILES),
             albums: CatalogCache::new(ALBUMS),
             album_catalogues: CatalogCache::new(ALBUM_CATALOGUES),
@@ -369,6 +389,30 @@ impl CatalogSource {
     pub async fn invalidate_artist(&self, id: &str) {
         self.artists.invalidate(id).await;
         self.catalogues.invalidate(id).await;
+        self.artist_songs.invalidate(id).await;
+    }
+
+    /// The releases of the artist as far as their page has read them.
+    pub fn peek_artist_releases(&self, id: &str) -> Vec<Album> {
+        let whole = self.catalogues.peek(id).map(|whole| whole.albums.clone());
+        whole
+            .filter(|albums| !albums.is_empty())
+            .or_else(|| Some(self.artists.peek(id)?.albums.clone()))
+            .unwrap_or_default()
+    }
+
+    /// Every song of the artist once [`Self::artist_songs`] has read them.
+    pub fn peek_artist_songs(&self, id: &str) -> Option<Arc<Vec<Track>>> {
+        self.artist_songs.peek(id)
+    }
+
+    /// Every song of the artist, newest release first and each release in its own order. Reading
+    /// them takes some providers a request for every album, so it is asked for only by a page that
+    /// lists them all.
+    pub async fn artist_songs(&self, id: &str) -> Result<Arc<Vec<Track>>> {
+        self.artist_songs
+            .load(id, self.backend.artist_songs(id))
+            .await
     }
 
     pub fn peek_artist_catalogue(&self, id: &str) -> Option<Arc<ArtistCatalogue>> {
@@ -1032,6 +1076,18 @@ mod tests {
                 featured: Vec::new(),
                 sections: Vec::new(),
             })
+        }
+    }
+
+    /// A cache that weighs how often an answer is asked for turns new ones away once it is full.
+    #[tokio::test]
+    async fn a_full_cache_holds_what_was_read_last() {
+        let cache = CatalogCache::new(2);
+        for id in ["a", "b", "c", "d", "e"] {
+            cache.load(id, async { Ok(id.to_owned()) }).await.unwrap();
+            cache.cache.run_pending_tasks().await;
+            cache.ready.run_pending_tasks();
+            assert!(cache.peek(id).is_some(), "{id}");
         }
     }
 
