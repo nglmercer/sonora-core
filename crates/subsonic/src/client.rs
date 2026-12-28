@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
 use async_trait::async_trait;
 use engine::Loudness;
 use futures::{StreamExt as _, TryStreamExt as _, stream};
@@ -89,6 +89,9 @@ const SUBTITLE_READS: usize = 4;
 /// How long a list waits for its subtitles before it shows without them, since the http client
 /// has no timeout of its own.
 const SUBTITLE_DEADLINE: Duration = Duration::from_secs(5);
+/// How long a native sign-in may take. It holds every other native request back, so one that is
+/// never answered has to end. Readers that cannot wait this long bound their whole lookup.
+const NAVIDROME_SIGN_IN_WAIT: Duration = Duration::from_secs(15);
 /// How long a failed native sign-in keeps every feature of the account from trying another. Navidrome
 /// takes five in twenty seconds by default. A reader that tries again after a longer pause gets one.
 const NAVIDROME_SIGN_IN_COOLDOWN: Duration = Duration::from_secs(10);
@@ -588,9 +591,12 @@ impl SubsonicClient {
         sign_in.token = None;
         // Reserve the cooldown before awaiting, since a caller can cancel the sign-in.
         sign_in.retry_after = Some(now + NAVIDROME_SIGN_IN_COOLDOWN);
-        // Home and subtitles already bound the whole lookup, including sign-in. Let interactive
-        // calls wait for their valid credentials instead of imposing an optional reader's limit.
-        let (value, account) = self.navidrome_login().await.inspect_err(|_| {
+        let signed_in =
+            match tokio::time::timeout(NAVIDROME_SIGN_IN_WAIT, self.navidrome_login()).await {
+                Ok(signed_in) => signed_in,
+                Err(_) => Err(anyhow!("navidrome sign-in took too long")),
+            };
+        let (value, account) = signed_in.inspect_err(|_| {
             sign_in.retry_after = Some(Instant::now() + NAVIDROME_SIGN_IN_COOLDOWN)
         })?;
         let token = NavidromeToken::new(value, rejected.is_some());
