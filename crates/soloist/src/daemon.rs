@@ -444,6 +444,8 @@ mod tests {
                 "--exact",
                 "daemon::tests::a_child_does_not_start_after_its_launcher_exits",
                 "--nocapture",
+                // One test thread puts the test's name in front of the first line.
+                "--test-threads=2",
             ])
             .env(LAUNCHER, "1")
             .stdin(Stdio::piped())
