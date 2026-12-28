@@ -1521,6 +1521,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn exported_playlist_round_trips_paths_starting_with_a_hash() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("music");
+        let paths = [
+            folder.join("#intro.flac"),
+            folder.join("regular.flac"),
+            folder.join("#disc").join("ending.flac"),
+            root.path().join("#outside.flac"),
+        ];
+        for path in &paths {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, []).unwrap();
+        }
+        let tracks = paths
+            .into_iter()
+            .map(|path| Track {
+                id: Some(TrackId::Local(path)),
+                playable: true,
+                ..Track::default()
+            })
+            .collect::<Vec<_>>();
+        let expected: Vec<_> = tracks
+            .iter()
+            .map(|track| track.id.as_ref().unwrap().to_string())
+            .collect();
+        let client = LocalClient::new(
+            Scanned {
+                tracks,
+                ..Scanned::default()
+            },
+            Database::at(root.path().join("state.sqlite")),
+            Index::new(storage::Cache::at(root.path().join("cache.sqlite"))),
+        );
+        let original = client.create_playlist("Mix").await.unwrap();
+        client
+            .add_tracks_to_playlist(&original, &expected)
+            .await
+            .unwrap();
+        let exported = folder.join("Mix.m3u8");
+        client.export_playlist(&original, &exported).await.unwrap();
+
+        let imported = client.import_playlist(&exported).await.unwrap();
+        assert_eq!(imported.skipped, 0);
+        let playlist = imported.playlist.unwrap();
+        let actual: Vec<_> = client
+            .playlist_tracks(playlist.id.as_str())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|track| track.id.unwrap().to_string())
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[tokio::test]
     async fn playlist_add_ignores_duplicates_without_changing_order_or_count() {
         let root = tempfile::tempdir().unwrap();
         let db = Database::at(root.path().join("state.sqlite"));

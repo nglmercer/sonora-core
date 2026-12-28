@@ -1,5 +1,6 @@
 //! M3U and M3U8 playlists, the plain lists of file paths most players read and write.
 
+use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
 
 use music::{Track, TrackId};
@@ -29,6 +30,11 @@ pub fn write(tracks: &[Track], folder: &Path) -> String {
             continue;
         };
         let path = path.strip_prefix(folder).unwrap_or(path);
+        // A relative path beginning with '#' needs a dot component so it is still an entry.
+        let path = match path.as_os_str().as_encoded_bytes().starts_with(b"#") {
+            true => Cow::Owned(Path::new(".").join(path)),
+            false => Cow::Borrowed(path),
+        };
         let title = match track.artists.is_empty() {
             true => track.name.clone(),
             false => format!("{} - {}", track.artists, track.name),
